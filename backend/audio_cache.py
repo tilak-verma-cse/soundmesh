@@ -193,10 +193,14 @@ class AudioCache:
             s1["extractor_args"] = {"youtube": {"player_client": ["web"]}}
             strategies.append(s1)
 
-        # Cookie-free android_vr typically resolves in ~1.6s when web cookies are throttled
-        s2 = self._build_base_ydl_opts(outtmpl, use_cookies=False)
-        s2["extractor_args"] = {"youtube": {"player_client": ["android_vr"]}}
-        strategies.append(s2)
+        # Default yt-dlp client (using Deno + bundled yt-dlp-ejs solver) without cookies
+        strategies.append(self._build_base_ydl_opts(outtmpl, use_cookies=False))
+
+        # Resilient cookie-free client fallbacks
+        for client in ("tv", "web_safari", "android_vr"):
+            s_alt = self._build_base_ydl_opts(outtmpl, use_cookies=False)
+            s_alt["extractor_args"] = {"youtube": {"player_client": [client]}}
+            strategies.append(s_alt)
 
         last_exc: Exception | None = None
         for opts in strategies:

@@ -45,7 +45,13 @@ export class SyncAudioEngine {
     this.speakerMuted = false;
     this.masterVolume = 1.0;
     this.masterMuted = false;
-    this.offsetMs = 0.0;
+    let initialOffset = 0.0;
+    try {
+      initialOffset = Number(localStorage.getItem("soundmesh_offset_ms") || "0") || 0.0;
+    } catch {
+      initialOffset = 0.0;
+    }
+    this.offsetMs = Math.max(-500, Math.min(500, initialOffset));
 
     // Spatial & EQ state
     this.posX = 0.0;
@@ -122,7 +128,7 @@ export class SyncAudioEngine {
   unlock() {
     const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
     if (!this.audioCtx) {
-      this.audioCtx = new AudioCtx({ latencyHint: "playback" });
+      this.audioCtx = new AudioCtx({ latencyHint: "interactive" });
       this.calibrator = new AcousticCalibrator(this.audioCtx, this.clockSync);
       this._buildGraph();
     }
@@ -146,7 +152,6 @@ export class SyncAudioEngine {
     this._requestWakeLock();
     this._registerMediaSessionHandlers();
     this._startLoops();
-    void this._ensureYtPlayer();
 
     if (this.playbackState) {
       this.applyPlaybackState(this.playbackState, true);
@@ -242,7 +247,7 @@ export class SyncAudioEngine {
 
   _startLoops() {
     if (this._driftTimer === null) {
-      this._driftTimer = setInterval(() => this._runDriftCheck(), 5000);
+      this._driftTimer = setInterval(() => this._runDriftCheck(), 500);
     }
     if (this._calTimer === null) {
       this._calTimer = setInterval(() => this._scheduleCalibrationClicks(), 50);
@@ -414,8 +419,13 @@ export class SyncAudioEngine {
     const clamped = Math.max(-500, Math.min(500, Number(ms) || 0));
     const delta = Math.abs(clamped - this.offsetMs);
     this.offsetMs = clamped;
+    try {
+      localStorage.setItem("soundmesh_offset_ms", String(clamped));
+    } catch {
+      // Ignore storage errors
+    }
     if (this.unlocked && this.playbackState && this.playbackState.status === "playing") {
-      if (delta >= 25) this._reschedulePlaying(true);
+      if (delta >= 12) this._reschedulePlaying(true);
       else this._runDriftCheck();
     }
   }
@@ -427,6 +437,32 @@ export class SyncAudioEngine {
     const base = this.audioCtx.baseLatency;
     if (typeof base === "number" && base > 0 && base < 0.5) return base;
     return 0;
+  }
+
+  _getCtxPerfAnchor() {
+    const ctx = this.audioCtx;
+    if (!ctx) return { ctxTime: 0, perfMs: performance.now(), hasOutputTs: false };
+    if (typeof ctx.getOutputTimestamp === "function") {
+      try {
+        const ts = ctx.getOutputTimestamp();
+        if (
+          ts &&
+          typeof ts.contextTime === "number" &&
+          ts.contextTime > 0 &&
+          typeof ts.performanceTime === "number" &&
+          ts.performanceTime > 0
+        ) {
+          return { ctxTime: ts.contextTime, perfMs: ts.performanceTime, hasOutputTs: true };
+        }
+      } catch {
+        // Ignore unsupported getOutputTimestamp errors
+      }
+    }
+    return {
+      ctxTime: ctx.currentTime,
+      perfMs: performance.now() + this._getHwLatencySec() * 1000.0,
+      hasOutputTs: false,
+    };
   }
 
   // ------------------------------------------------------------------
@@ -634,19 +670,19 @@ export class SyncAudioEngine {
     this._stopPlaybackNodes();
 
     const ctx = this.audioCtx;
-    const hwLatencySec = this._getHwLatencySec();
-    const targetStartPerfMs =
-      pb.anchor_server_ms - this.clockSync.offsetMs + this.offsetMs - hwLatencySec * 1000;
-    const delaySec = (targetStartPerfMs - performance.now()) / 1000.0;
+    const anchor = this._getCtxPerfAnchor();
+    const targetStartPerfMs = pb.anchor_server_ms - this.clockSync.offsetMs + this.offsetMs;
+    const targetCtxTime = anchor.ctxTime + (targetStartPerfMs - anchor.perfMs) / 1000.0;
+    const delaySec = targetCtxTime - ctx.currentTime;
     const rate = pb.playback_rate || 1.0;
 
     let whenCtxTime;
     let startOffsetSec;
     if (delaySec >= 0) {
-      whenCtxTime = ctx.currentTime + delaySec;
+      whenCtxTime = targetCtxTime;
       startOffsetSec = Math.max(0, pb.anchor_position_sec);
     } else {
-      const safetyLead = 0.045;
+      const safetyLead = 0.035;
       whenCtxTime = ctx.currentTime + safetyLead;
       startOffsetSec = Math.max(0, pb.anchor_position_sec + (-delaySec + safetyLead) * rate);
     }
@@ -789,8 +825,9 @@ export class SyncAudioEngine {
     }
 
     if (!this._ytReady || !this._ytPlayer || this.playbackState?.generation !== pb.generation) {
-      if (pb.status === "loading" && typeof this.onReady === "function") {
-        this.onReady(pb.generation);
+      if (this.playbackState?.generation === pb.generation) {
+        this.syncStatus = "error";
+        this._emitTelemetry(0);
       }
       return;
     }
@@ -887,9 +924,10 @@ export class SyncAudioEngine {
       return;
     }
 
-    const hwLatencySec = this._getHwLatencySec();
-    const effectiveServerNow =
-      this.clockSync.getServerTimeMs() - this.offsetMs + hwLatencySec * 1000;
+    const anchor = this._getCtxPerfAnchor();
+    const nowCtx = this.audioCtx.currentTime;
+    const outputPerfMsAtNowCtx = anchor.perfMs + (nowCtx - anchor.ctxTime) * 1000.0;
+    const effectiveServerNow = outputPerfMsAtNowCtx + this.clockSync.offsetMs - this.offsetMs;
 
     if (effectiveServerNow < pb.anchor_server_ms) return;
 
@@ -951,26 +989,25 @@ export class SyncAudioEngine {
     if (!this._activeSource || !this.currentBuffer) return;
     if (expectedPos >= this.currentBuffer.duration) return;
 
-    const nowCtx = this.audioCtx.currentTime;
     const actualPos = this._getActualBufferPositionSec();
     const driftMs = (expectedPos - actualPos) * 1000.0;
     this.lastDriftMs = driftMs;
     const absDrift = Math.abs(driftMs);
 
-    if (absDrift < 25) {
+    if (absDrift < 4) {
       if (this._activeRate !== baseRate) {
         this._integratedBufferPos = actualPos;
         this._lastRateCtxTime = nowCtx;
         this._activeRate = baseRate;
-        this._activeSource.playbackRate.setTargetAtTime(baseRate, nowCtx, 0.08);
+        this._activeSource.playbackRate.setTargetAtTime(baseRate, nowCtx, 0.06);
       }
       this.syncStatus = "locked";
-    } else if (absDrift <= 280) {
-      const nextRate = baseRate + Math.max(-0.006, Math.min(0.006, driftMs / 8000.0));
+    } else if (absDrift <= 140) {
+      const nextRate = baseRate + Math.max(-0.004, Math.min(0.004, driftMs / 4000.0));
       this._integratedBufferPos = actualPos;
       this._lastRateCtxTime = nowCtx;
       this._activeRate = nextRate;
-      this._activeSource.playbackRate.setTargetAtTime(nextRate, nowCtx, 0.08);
+      this._activeSource.playbackRate.setTargetAtTime(nextRate, nowCtx, 0.06);
       this.syncStatus = "syncing";
     } else {
       this._reschedulePlaying(true);
@@ -1008,12 +1045,11 @@ export class SyncAudioEngine {
     if (!intervalMs || intervalMs <= 0) return;
 
     const ctx = this.audioCtx;
-    const hwLatencyMs = this._getHwLatencySec() * 1000.0;
+    const anchor = this._getCtxPerfAnchor();
     const serverNow = this.clockSync.getServerTimeMs();
     const lookaheadMs = 200;
 
-    const effectiveAnchorPerfMs =
-      anchorServerMs - this.clockSync.offsetMs + this.offsetMs - hwLatencyMs;
+    const effectiveAnchorPerfMs = anchorServerMs - this.clockSync.offsetMs + this.offsetMs;
     const nowPerf = performance.now();
 
     if (this._calNextIndex < 0) {
@@ -1025,15 +1061,18 @@ export class SyncAudioEngine {
       const clickPerfMs = effectiveAnchorPerfMs + this._calNextIndex * intervalMs;
       if (clickPerfMs > nowPerf + lookaheadMs) break;
 
-      const delaySec = (clickPerfMs - nowPerf) / 1000.0;
-      if (delaySec >= -0.02) {
-        this._fireClickAt(ctx.currentTime + Math.max(0.005, delaySec), this._calNextIndex % 4 === 0);
+      const whenCtx = anchor.ctxTime + (clickPerfMs - anchor.perfMs) / 1000.0;
+      if (whenCtx - ctx.currentTime >= -0.02) {
+        this._fireClickAt(Math.max(ctx.currentTime + 0.005, whenCtx), this._calNextIndex % 4 === 0);
       }
       this._calNextIndex += 1;
     }
   }
 
   _fireClickAt(whenCtx, accent = false) {
+    if (this.calibrator) {
+      this.calibrator.emitChirpAt(whenCtx, this.outputGain);
+    }
     const ctx = this.audioCtx;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
@@ -1041,7 +1080,7 @@ export class SyncAudioEngine {
     osc.frequency.setValueAtTime(accent ? 1600 : 1200, whenCtx);
 
     gain.gain.setValueAtTime(0.0001, whenCtx);
-    gain.gain.exponentialRampToValueAtTime(accent ? 0.65 : 0.45, whenCtx + 0.002);
+    gain.gain.exponentialRampToValueAtTime(accent ? 0.35 : 0.22, whenCtx + 0.002);
     gain.gain.exponentialRampToValueAtTime(0.0001, whenCtx + 0.022);
 
     osc.connect(gain);
@@ -1052,17 +1091,17 @@ export class SyncAudioEngine {
 
   emitTimedChirp(startServerMs) {
     if (!this.unlocked || !this.audioCtx || !this.calibrator) return;
-    const hwLatencyMs = this._getHwLatencySec() * 1000.0;
-    const targetPerfMs = startServerMs - this.clockSync.offsetMs + this.offsetMs - hwLatencyMs;
-    const delaySec = Math.max(0.01, (targetPerfMs - performance.now()) / 1000.0);
-    this.calibrator.emitChirpAt(this.audioCtx.currentTime + delaySec, this.analyser);
+    const anchor = this._getCtxPerfAnchor();
+    const targetPerfMs = startServerMs - this.clockSync.offsetMs + this.offsetMs;
+    const whenCtx = anchor.ctxTime + (targetPerfMs - anchor.perfMs) / 1000.0;
+    this.calibrator.emitChirpAt(Math.max(this.audioCtx.currentTime + 0.01, whenCtx), this.analyser);
   }
 
   async runMicAutoCalibrate(onProgress = null) {
     if (!this.unlocked || !this.calibrator) {
       throw new Error("Enable speaker audio first.");
     }
-    return await this.calibrator.measureOffsetFromPulse(this.calibrationState, 10500, onProgress);
+    return await this.calibrator.measureOffsetFromPulse(this.calibrationState, 3500, onProgress);
   }
 
   playIdentifyChime() {

@@ -374,6 +374,12 @@ input[type="range"]:not([data-band])::-webkit-slider-thumb {
   padding: 0.4rem 0.5rem;
 }
 
+#stageOptionsMenu {
+  top: auto;
+  bottom: calc(100% + 10px);
+  z-index: 140;
+}
+
 @keyframes popIn {
   from { opacity: 0; transform: translateY(-6px) scale(0.96); }
   to { opacity: 1; transform: translateY(0) scale(1); }
@@ -582,12 +588,22 @@ input[type="range"]:not([data-band])::-webkit-slider-thumb {
   border: 1px solid var(--border-strong);
   font-size: 0.78rem;
   font-weight: 600;
+  min-width: 0;
+  max-width: 240px;
+}
+
+#headerRoomName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .room-pill code {
   font-family: var(--font-mono);
   font-size: 0.71rem;
   color: var(--accent);
+  flex-shrink: 0;
 }
 
 .status-pill {
@@ -1267,6 +1283,7 @@ body.ui-party .now-title { font-size: clamp(1.4rem, 2.8vw, 2rem); }
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow-x: hidden;
   overflow-y: auto;
 }
 
@@ -1581,11 +1598,12 @@ body.is-playing .vinyl-grooves { animation-play-state: running; }
 .sonar-visual {
   width: 46px; height: 46px; border-radius: 50%; background: var(--accent-soft);
   border: 1px solid var(--border-accent); display: grid; place-items: center; position: relative; color: var(--accent);
+  margin: 0.4rem 0 0.65rem;
 }
 .sonar-ring { position: absolute; inset: -1px; border-radius: 50%; border: 1.5px solid var(--accent); opacity: 0; pointer-events: none; }
 .acoustic-box.sonar-listening .sonar-ring.s1 { animation: sonarPing 1.5s ease-out infinite; }
 .acoustic-box.sonar-listening .sonar-ring.s2 { animation: sonarPing 1.5s ease-out 0.75s infinite; }
-@keyframes sonarPing { 0% { transform: scale(1); opacity: 0.85; } 100% { transform: scale(2.4); opacity: 0; } }
+@keyframes sonarPing { 0% { transform: scale(1); opacity: 0.85; } 100% { transform: scale(1.85); opacity: 0; } }
 .acoustic-actions { display: flex; gap: 0.45rem; flex-wrap: wrap; }
 .sonar-readout { background: var(--bg-well); border: 1px solid var(--border); border-radius: 8px; padding: 0.4rem 0.65rem; font-size: 0.72rem; }
 
@@ -1664,7 +1682,7 @@ body.is-playing .vinyl-grooves { animation-play-state: running; }
 
   .topbar { height: 54px; padding: 0 0.65rem; gap: 0.35rem; }
   .topbar-left, .topbar-right, .room-header-cluster, .room-top-controls, .nav-account-area { gap: 0.35rem; min-width: 0; }
-  .room-pill { padding: 0.24rem 0.55rem; font-size: 0.73rem; max-width: 145px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .room-pill { padding: 0.24rem 0.55rem; font-size: 0.73rem; max-width: 185px; overflow: hidden; white-space: nowrap; }
 
   .room-view {
     height: calc(100vh - 54px);

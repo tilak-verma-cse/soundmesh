@@ -1,5 +1,5 @@
-const CACHE_NAME = "soundmesh-shell-v5";
-const SHELL_ASSETS = ["/", "/css/styles.css", "/js/app.js", "/js/env.js", "/manifest.json"];
+const CACHE_NAME = "soundmesh-shell-v7";
+const SHELL_ASSETS = ["/", "/css/styles.css?v=6", "/js/app.js?v=6", "/js/env.js", "/js/cal_worklet.js", "/manifest.json"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -26,7 +26,10 @@ self.addEventListener("fetch", (event) => {
   ) {
     return;
   }
+  const req = url.origin === self.location.origin
+    ? new Request(event.request, { cache: "no-cache" })
+    : event.request;
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request))
+    fetch(req).catch(() => caches.match(event.request))
   );
 });

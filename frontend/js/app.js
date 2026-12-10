@@ -14,10 +14,15 @@ function svgIcon(name, size = 16) {
 }
 
 function getOrCreateClientId() {
-  let id = localStorage.getItem("soundmesh_client_id");
-  if (!id) {
+  let id = "";
+  try {
+    id = sessionStorage.getItem("soundmesh_client_id") || "";
+    if (!id) {
+      id = (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2, 14)).slice(0, 12);
+      sessionStorage.setItem("soundmesh_client_id", id);
+    }
+  } catch {
     id = (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2, 14)).slice(0, 12);
-    localStorage.setItem("soundmesh_client_id", id);
   }
   return id;
 }
@@ -563,6 +568,13 @@ function applyUiMode(mode) {
   });
   if (activeLayoutLabel) activeLayoutLabel.textContent = LAYOUT_NAMES[mode] || "Focus";
   themeToggleBtn.classList.toggle("hidden", mode !== "minimal");
+  const layoutDivider = themeToggleBtn.previousElementSibling;
+  if (layoutDivider && layoutDivider.classList.contains("menu-divider")) {
+    layoutDivider.classList.toggle(
+      "hidden",
+      mode !== "minimal" && installPwaBtn.classList.contains("hidden")
+    );
+  }
   if (themeToggleLabel) {
     themeToggleLabel.textContent =
       currentMinimalTheme === "light" ? "Switch to Obsidian Dark" : "Switch to Ceramic Light";
@@ -1882,7 +1894,7 @@ micAutoCalBtn.addEventListener("click", async () => {
       audioEngine.setVolumes({ speakerMuted: true });
     }
 
-    acousticResultText.textContent = "Listening via microphone… 10s remaining";
+    acousticResultText.textContent = "Listening via microphone… 4s remaining";
     const res = await audioEngine.runMicAutoCalibrate((secLeft) => {
       acousticResultText.textContent = `Listening via microphone… ${secLeft}s remaining`;
     });

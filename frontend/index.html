@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
   <link rel="apple-touch-icon" href="/icons/icon.svg" />
-  <link rel="stylesheet" href="/css/styles.css" />
+  <link rel="stylesheet" href="/css/styles.css?v=6" />
 </head>
 <body class="ui-minimal page-stage">
   <!-- Reusable Precision Vector Sprite Sheet -->
@@ -151,7 +151,7 @@
   </header>
 
   <!-- ==================== STREAMLINED TABBED LOBBY ==================== -->
-  <main id="lobbyView" class="lobby-view">
+  <section id="lobbyView" class="lobby-view" aria-label="SoundMesh Lobby">
     <section class="lobby-hero">
       <div class="lobby-hero-copy">
         <div class="hero-eyebrow">
@@ -302,7 +302,7 @@
         <div id="roomsDirectoryGrid" class="rooms-grid"></div>
       </div>
     </section>
-  </main>
+  </section>
 
   <!-- ==================== ACTIVE ROOM EXPERIENCE ==================== -->
   <div id="roomView" class="room-view hidden">
@@ -348,7 +348,7 @@
     <div id="calibrationBanner" class="calibration-banner hidden">
       <div class="cal-info">
         <span class="cal-badge">SYNC PULSE ON</span>
-        <span>Reference clicks playing — hold phone near speakers &amp; tap <strong>10s Mic Align</strong> under Speakers → Sync.</span>
+        <span>Reference clicks playing — hold phone near speakers &amp; tap <strong>3s Magic Sync</strong> under Speakers → Sync.</span>
       </div>
       <button id="stopCalibrationBtn" class="btn btn-amber btn-sm">Resume Music</button>
     </div>
@@ -595,15 +595,15 @@
               <div class="sonar-ring s2"></div>
               <svg class="svg-i sonar-mic-icon" width="20" height="20"><use href="#i-mic"/></svg>
             </div>
-            <h4>10-Second Room Mic Sync (Optional)</h4>
-            <p class="muted-text">Cloud sync already aligns devices across different networks every 5s. If speakers are in the same physical room, tap below so THIS phone's mic listens to clicks for 10s to cancel Bluetooth/speaker hardware delay.</p>
+            <h4>3-Second Magic Sync (Optional)</h4>
+            <p class="muted-text">Hardware audio timestamps and continuous 500ms phase lock align speakers automatically. In the same room, tap below for a 3s AudioWorklet chirp sweep to cancel Bluetooth or speaker hardware delay.</p>
             <div class="acoustic-actions">
               <button id="micAutoCalBtn" class="btn btn-primary btn-sm">
                 <svg class="svg-i" width="14" height="14"><use href="#i-mic"/></svg>
-                <span>Start 10s Mic Sync</span>
+                <span>Start 3s Magic Sync</span>
               </button>
             </div>
-            <div id="acousticResultText" class="sonar-readout mono-sm">Cloud sync locked · Mic align optional.</div>
+            <div id="acousticResultText" class="sonar-readout mono-sm">Auto phase-lock active · 3s chirp align optional.</div>
           </div>
         </div>
 
@@ -646,7 +646,7 @@
                 <div class="vinyl-label"></div>
               </div>
               <div class="artwork-wrap" id="artworkBeatWrap">
-                <img id="nowArtwork" class="now-artwork hidden" crossorigin="anonymous" alt="Album cover" />
+                <img id="nowArtwork" class="now-artwork hidden" alt="Album cover" />
                 <div id="nowArtworkPlaceholder" class="now-artwork-placeholder">
                   <svg viewBox="0 0 48 48" width="44" height="44">
                     <circle cx="20" cy="24" r="12" fill="none" stroke="currentColor" stroke-width="2.5"/>
@@ -848,6 +848,6 @@ GOOGLE_CLIENT_SECRET=...</pre>
 
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script type="module" src="/js/app.js"></script>
+  <script type="module" src="/js/app.js?v=6"></script>
 </body>
 </html>

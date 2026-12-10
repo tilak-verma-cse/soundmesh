@@ -833,7 +833,7 @@ class SyncRoom:
                     self.audio_cache.set_fallback_query(track.video_id, fallback_query)
                     info = await asyncio.wait_for(
                         self.audio_cache.ensure_track(track.video_id),
-                        timeout=8.5,
+                        timeout=14.0,
                     )
                     if self.playback.generation != generation:
                         return
@@ -846,12 +846,24 @@ class SyncRoom:
                 except Exception as exc:
                     if is_local:
                         raise
+                    err_lower = str(exc).lower()
+                    is_single_video_err = any(
+                        tok in err_lower
+                        for tok in (
+                            "video is not available",
+                            "video unavailable",
+                            "private video",
+                            "members-only",
+                            "copyright",
+                        )
+                    )
                     logger.warning(
-                        "Server yt-dlp fetch failed for %s (%s); switching room to synced Direct YouTube engine",
+                        "Server yt-dlp fetch failed for %s (%s); switching track to Direct YouTube engine",
                         track.video_id,
                         exc,
                     )
-                    self._ytdlp_blocked_until = server_now_ms() + 300_000.0
+                    if not is_single_video_err:
+                        self._ytdlp_blocked_until = server_now_ms() + 45_000.0
                     use_yt_iframe = True
 
             if self.playback.generation != generation:
