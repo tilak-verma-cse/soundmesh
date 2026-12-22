@@ -1,4 +1,4 @@
-const CACHE_NAME = "soundmesh-shell-v8";
+const CACHE_NAME = "soundmesh-shell-v9";
 const SHELL_ASSETS = ["/", "/css/styles.css?v=6", "/js/app.js?v=6", "/js/env.js", "/js/cal_worklet.js", "/manifest.json"];
 
 self.addEventListener("install", (event) => {

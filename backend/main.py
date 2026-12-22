@@ -327,11 +327,12 @@ async def auth_google_callback(
     state: str | None = None,
     error: str | None = None,
 ) -> RedirectResponse:
+    err_base = config.FRONTEND_URL or ""
     if error:
-        return RedirectResponse(url=f"/?{urlencode({'auth_error': error})}", status_code=302)
+        return RedirectResponse(url=f"{err_base}/?{urlencode({'auth_error': error})}", status_code=302)
     if not code or not state:
         return RedirectResponse(
-            url=f"/?{urlencode({'auth_error': 'missing_oauth_params'})}", status_code=302
+            url=f"{err_base}/?{urlencode({'auth_error': 'missing_oauth_params'})}", status_code=302
         )
     try:
         _user, session_token, next_url = await auth_service.handle_google_callback(
@@ -340,7 +341,7 @@ async def auth_google_callback(
     except Exception as exc:
         logger.warning("Google OAuth callback error: %s", exc)
         return RedirectResponse(
-            url=f"/?{urlencode({'auth_error': 'oauth_exchange_failed'})}", status_code=302
+            url=f"{err_base}/?{urlencode({'auth_error': 'oauth_exchange_failed'})}", status_code=302
         )
 
     safe_next = auth_service.sanitize_next_url(next_url)

@@ -424,6 +424,9 @@ const mobileQueueNav = el("mobileQueueNav");
 // ------------------------------------------------------------------
 
 let currentUser = null;
+let authConfigLoaded = false;
+let authRetryTimer = null;
+let authRetryCount = 0;
 let authConfig = {
   google_enabled: false,
   youtube_scope_enabled: true,
@@ -765,15 +768,43 @@ wsClient = new WSClient({
 // ------------------------------------------------------------------
 
 async function refreshAuth() {
-  await exchangePendingOauthTicket();
-  const resp = await apiFetch("/api/auth/me");
-  const data = await resp.json();
-  currentUser = data.user || null;
-  authConfig = data.auth_config || authConfig;
-  renderAccountUI();
+  try {
+    await exchangePendingOauthTicket();
+    const resp = await apiFetch("/api/auth/me");
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    currentUser = data.user || null;
+    authConfig = data.auth_config || authConfig;
+    authConfigLoaded = true;
+    authRetryCount = 0;
+    if (authRetryTimer !== null) {
+      clearTimeout(authRetryTimer);
+      authRetryTimer = null;
+    }
+    renderAccountUI();
+    return true;
+  } catch {
+    authConfigLoaded = false;
+    renderAccountUI();
+    if (authRetryTimer === null && authRetryCount < 12) {
+      authRetryCount += 1;
+      authRetryTimer = setTimeout(() => {
+        authRetryTimer = null;
+        void refreshAuth();
+      }, 5000);
+    }
+    return false;
+  }
 }
 
-function startGoogleLogin(includeYt = true) {
+async function startGoogleLogin(includeYt = true) {
+  if (!authConfigLoaded || !authConfig.google_enabled) {
+    await refreshAuth();
+  }
+  if (!authConfigLoaded) {
+    showToast("Server is waking up — please try Google Sign-In again in a few seconds.");
+    return;
+  }
   if (!authConfig.google_enabled) {
     oauthCallbackPreview.textContent = authConfig.callback_url;
     oauthSetupModal.classList.remove("hidden");

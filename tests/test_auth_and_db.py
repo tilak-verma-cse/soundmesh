@@ -220,3 +220,23 @@ def test_google_oauth_pkce_flow_and_personal_youtube_playlists(
             assert tracks[0]["duration_sec"] == 212.0
     finally:
         db.close()
+
+
+def test_google_oauth_error_redirects_to_frontend_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = _use_isolated_state(tmp_path, monkeypatch)
+    monkeypatch.setattr(config, "FRONTEND_URL", "https://soundmesh-frontend.vercel.app")
+    try:
+        with TestClient(app_main.app) as client:
+            resp = client.get(
+                "/api/auth/google/callback?error=access_denied",
+                follow_redirects=False,
+            )
+            assert resp.status_code == 302
+            assert (
+                resp.headers["location"]
+                == "https://soundmesh-frontend.vercel.app/?auth_error=access_denied"
+            )
+    finally:
+        db.close()
