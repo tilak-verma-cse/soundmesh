@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Literal
 from pydantic import BaseModel, Field, field_validator
@@ -55,7 +56,13 @@ class Track(BaseModel):
     @field_validator("duration_sec")
     @classmethod
     def _clamp_duration(cls, v: float) -> float:
-        return max(0.0, min(86400.0, float(v or 0.0)))
+        try:
+            num = float(v or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(num):
+            return 0.0
+        return max(0.0, min(86400.0, num))
 
     @field_validator("thumbnail")
     @classmethod
@@ -110,6 +117,7 @@ class PlaybackState(BaseModel):
     status: PlaybackStatus = "stopped"
     loading_phase: LoadingPhase = ""
     loading_error: str = ""
+    fallback_reason: str = ""
     track: Track | None = None
     queue_index: int = -1
     anchor_server_ms: float = 0.0
@@ -129,6 +137,7 @@ class CalibrationState(BaseModel):
     active: bool = False
     anchor_server_ms: float = 0.0
     interval_ms: float = 1000.0
+    target_speaker_id: str | None = None
 
 
 class RoomSnapshot(BaseModel):

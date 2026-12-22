@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import random
 import secrets
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ from backend.config import (
     READY_BARRIER_TIMEOUT_SEC,
     SPEAKER_STALE_TIMEOUT_MS,
     STREAMING_THRESHOLD_SEC,
+    YTDLP_CIRCUIT_BREAKER_MS,
     server_now_ms,
 )
 from backend.models import (
@@ -286,7 +288,57 @@ class SyncRoom:
                 await asyncio.wait_for(conn.ws.send_json(payload), timeout=3.0)
             return True
         except Exception:
-            await self.unregister_speaker(speaker_id)
+            await self.unregister_speaker(speaker_id, ws=conn.ws)
+            return False
+
+    async def send_pong(
+        self, speaker_id: str, ws: WebSocket, msg: dict[str, Any]
+    ) -> bool:
+        """Reply to a clock-sync ping under conn.lock so WS frames never interleave."""
+        t1 = server_now_ms()
+        conn = self.speakers.get(speaker_id)
+        if not conn or conn.ws is not ws:
+            return False
+
+        raw_seq = msg.get("seq", 0)
+        try:
+            seq_val = (
+                int(raw_seq)
+                if raw_seq is not None and not isinstance(raw_seq, bool)
+                else 0
+            )
+        except (TypeError, ValueError, OverflowError):
+            seq_val = 0
+
+        raw_t0 = msg.get("t0", 0)
+        try:
+            t0_val = (
+                float(raw_t0)
+                if raw_t0 is not None and not isinstance(raw_t0, bool)
+                else 0.0
+            )
+            if not math.isfinite(t0_val):
+                t0_val = 0.0
+        except (TypeError, ValueError, OverflowError):
+            t0_val = 0.0
+
+        payload: dict[str, Any] = {
+            "type": "sync_pong",
+            "seq": seq_val,
+            "t0": t0_val,
+            "t1": t1,
+            "t2": 0.0,
+        }
+        try:
+            async with conn.lock:
+                current = self.speakers.get(speaker_id)
+                if current is not conn or conn.ws is not ws:
+                    return False
+                payload["t2"] = server_now_ms()
+                await asyncio.wait_for(ws.send_json(payload), timeout=3.0)
+            return True
+        except Exception:
+            await self.unregister_speaker(speaker_id, ws=ws)
             return False
 
     async def broadcast(
@@ -301,22 +353,24 @@ class SyncRoom:
         if not targets:
             return
 
-        async def _send(sid: str, conn: SpeakerConnection) -> str | None:
+        async def _send(
+            sid: str, conn: SpeakerConnection
+        ) -> tuple[str, WebSocket] | None:
             try:
                 async with conn.lock:
                     await asyncio.wait_for(conn.ws.send_json(payload), timeout=3.0)
                 return None
             except Exception:
-                return sid
+                return (sid, conn.ws)
 
         results = await asyncio.gather(
             *(_send(sid, conn) for sid, conn in targets),
             return_exceptions=True,
         )
-        dropped = [r for r in results if isinstance(r, str)]
+        dropped = [r for r in results if isinstance(r, tuple)]
         if dropped:
-            for sid in dropped:
-                await self.unregister_speaker(sid)
+            for sid, dropped_ws in dropped:
+                await self.unregister_speaker(sid, ws=dropped_ws)
 
     async def broadcast_room_state(self) -> None:
         await self.broadcast({"type": "room_state", "state": self.build_snapshot()})
@@ -396,7 +450,13 @@ class SyncRoom:
             speaker_id = f"sp_{secrets.token_hex(5)}"
 
         clean_role: SpeakerRole = role if role in _VALID_ROLES else "stereo"  # type: ignore[assignment]
-        clamped_offset = max(-500.0, min(500.0, float(offset_ms)))
+        try:
+            raw_offset = float(offset_ms)
+        except (TypeError, ValueError, OverflowError):
+            raw_offset = 0.0
+        clamped_offset = (
+            max(-500.0, min(500.0, raw_offset)) if math.isfinite(raw_offset) else 0.0
+        )
         resolved_user_name = (user_name or name or "Speaker")[:40]
         is_owner = bool(user_id and self.owner_user_id and user_id == self.owner_user_id)
 
@@ -644,15 +704,19 @@ class SyncRoom:
             st.role = fields["role"]
         if "volume" in fields:
             try:
-                st.volume = max(0.0, min(1.0, float(fields["volume"])))
-            except (TypeError, ValueError):
+                val = float(fields["volume"])
+                if math.isfinite(val):
+                    st.volume = max(0.0, min(1.0, val))
+            except (TypeError, ValueError, OverflowError):
                 pass
         if "muted" in fields:
             st.muted = bool(fields["muted"])
         if "offset_ms" in fields:
             try:
-                st.offset_ms = max(-500.0, min(500.0, float(fields["offset_ms"])))
-            except (TypeError, ValueError):
+                val = float(fields["offset_ms"])
+                if math.isfinite(val):
+                    st.offset_ms = max(-500.0, min(500.0, val))
+            except (TypeError, ValueError, OverflowError):
                 pass
         if "audio_unlocked" in fields:
             st.audio_unlocked = bool(fields["audio_unlocked"])
@@ -662,13 +726,17 @@ class SyncRoom:
                 st.sync_status = "needs_unlock"
         if "pos_x" in fields:
             try:
-                st.pos_x = max(-1.0, min(1.0, float(fields["pos_x"])))
-            except (TypeError, ValueError):
+                val = float(fields["pos_x"])
+                if math.isfinite(val):
+                    st.pos_x = max(-1.0, min(1.0, val))
+            except (TypeError, ValueError, OverflowError):
                 pass
         if "pos_y" in fields:
             try:
-                st.pos_y = max(-1.0, min(1.0, float(fields["pos_y"])))
-            except (TypeError, ValueError):
+                val = float(fields["pos_y"])
+                if math.isfinite(val):
+                    st.pos_y = max(-1.0, min(1.0, val))
+            except (TypeError, ValueError, OverflowError):
                 pass
         if "spatial_enabled" in fields:
             st.spatial_enabled = bool(fields["spatial_enabled"])
@@ -676,8 +744,10 @@ class SyncRoom:
             st.eq_preset = fields["eq_preset"]
         if "eq_bands" in fields and isinstance(fields["eq_bands"], list) and len(fields["eq_bands"]) == 5:
             try:
-                st.eq_bands = [max(-12.0, min(12.0, float(b))) for b in fields["eq_bands"]]
-            except (TypeError, ValueError):
+                bands = [float(b) for b in fields["eq_bands"]]
+                if all(math.isfinite(b) for b in bands):
+                    st.eq_bands = [max(-12.0, min(12.0, b)) for b in bands]
+            except (TypeError, ValueError, OverflowError):
                 pass
 
         await self.broadcast_speakers()
@@ -693,8 +763,18 @@ class SyncRoom:
         if not conn:
             return
         st = conn.state
-        st.rtt_ms = round(max(0.0, float(rtt_ms)), 1)
-        st.drift_ms = round(float(drift_ms), 1)
+        try:
+            rtt_val = float(rtt_ms)
+            if math.isfinite(rtt_val):
+                st.rtt_ms = round(max(0.0, rtt_val), 1)
+        except (TypeError, ValueError, OverflowError):
+            pass
+        try:
+            drift_val = float(drift_ms)
+            if math.isfinite(drift_val):
+                st.drift_ms = round(drift_val, 1)
+        except (TypeError, ValueError, OverflowError):
+            pass
         if sync_status in {"locked", "syncing", "buffering", "idle", "needs_unlock"}:
             st.sync_status = sync_status  # type: ignore[assignment]
 
@@ -726,7 +806,12 @@ class SyncRoom:
         else:
             await self.send_to(target_id, payload)
 
-    async def set_calibration(self, actor_id: str, active: bool) -> None:
+    async def set_calibration(
+        self,
+        actor_id: str,
+        active: bool,
+        target_speaker_id: str | None = None,
+    ) -> None:
         if not self.can_control_room(actor_id):
             return
         if active:
@@ -737,22 +822,56 @@ class SyncRoom:
                 self.playback.anchor_server_ms = server_now_ms()
             self.calibration.active = True
             self.calibration.anchor_server_ms = server_now_ms() + 500.0
+            self.calibration.target_speaker_id = (
+                target_speaker_id
+                if target_speaker_id and target_speaker_id in self.speakers
+                else None
+            )
         else:
             self.calibration.active = False
+            self.calibration.target_speaker_id = None
         await self.broadcast_room_state()
 
     # ------------------------------------------------------------------
     # Ready-Barrier Coordination
     # ------------------------------------------------------------------
 
-    def mark_track_ready(self, speaker_id: str, generation: int) -> None:
+    def mark_track_ready(
+        self,
+        speaker_id: str,
+        generation: int,
+        duration_sec: float | None = None,
+    ) -> None:
         conn = self.speakers.get(speaker_id)
         if not conn:
             return
         conn.state.ready_generation = generation
         if conn.state.audio_unlocked and conn.state.sync_status == "buffering":
             conn.state.sync_status = "idle"
+
+        pb = self.playback
+        duration_updated = False
+        if pb.generation == generation and duration_sec is not None:
+            try:
+                dur = float(duration_sec)
+            except (TypeError, ValueError, OverflowError):
+                dur = 0.0
+            if math.isfinite(dur) and 1.0 <= dur <= 14400.0:
+                if pb.audio_duration_sec <= 0.0:
+                    pb.audio_duration_sec = round(dur, 3)
+                    duration_updated = True
+                if pb.track is not None and pb.track.duration_sec <= 0.0:
+                    pb.track.duration_sec = round(dur, 3)
+                    duration_updated = True
+
         self._check_ready_barrier()
+
+        if duration_updated and pb.status == "playing":
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self.broadcast_playback())
+            except RuntimeError:
+                pass
 
     def _check_ready_barrier(self) -> None:
         if self._barrier_event is None or self._barrier_event.is_set():
@@ -791,6 +910,9 @@ class SyncRoom:
         if self._load_task and not self._load_task.done():
             self._load_task.cancel()
 
+        self.calibration.active = False
+        self.calibration.target_speaker_id = None
+
         pb = self.playback
         pb.generation += 1
         gen = pb.generation
@@ -799,6 +921,7 @@ class SyncRoom:
         pb.status = "loading"
         pb.loading_phase = "downloading"
         pb.loading_error = ""
+        pb.fallback_reason = ""
         pb.track = track
         pb.queue_index = index
         pb.audio_ready = False
@@ -863,7 +986,7 @@ class SyncRoom:
                         exc,
                     )
                     if not is_single_video_err:
-                        self._ytdlp_blocked_until = server_now_ms() + 45_000.0
+                        self._ytdlp_blocked_until = server_now_ms() + YTDLP_CIRCUIT_BREAKER_MS
                     use_yt_iframe = True
 
             if self.playback.generation != generation:
@@ -875,10 +998,14 @@ class SyncRoom:
                 pb.audio_url = f"yt:{track.video_id}"
                 pb.audio_duration_sec = duration_sec if duration_sec > 0 else 240.0
                 pb.use_streaming = False
+                pb.fallback_reason = (
+                    "Direct YouTube IFrame fallback active (server stream unavailable)"
+                )
             else:
                 pb.audio_url = f"/api/audio/{track.video_id}"
                 pb.audio_duration_sec = duration_sec
                 pb.use_streaming = duration_sec > STREAMING_THRESHOLD_SEC
+                pb.fallback_reason = ""
             pb.loading_phase = "buffering"
 
             barrier_event = asyncio.Event()
@@ -886,6 +1013,16 @@ class SyncRoom:
             self._barrier_generation = generation
 
             await self.broadcast_room_state()
+            if use_yt_iframe:
+                await self.broadcast(
+                    {
+                        "type": "sync_notice",
+                        "level": "warning",
+                        "code": "yt_iframe_fallback",
+                        "video_id": track.video_id,
+                        "message": pb.fallback_reason,
+                    }
+                )
 
             unlocked_count = sum(
                 1 for conn in self.speakers.values() if conn.state.audio_unlocked
@@ -1090,6 +1227,7 @@ class SyncRoom:
         self.playback.status = "stopped"
         self.playback.loading_phase = ""
         self.playback.loading_error = ""
+        self.playback.fallback_reason = ""
         self.playback.track = None
         self.playback.queue_index = -1
         self.playback.audio_ready = False
@@ -1115,6 +1253,7 @@ class SyncRoom:
             return
         if self.playback.status == "paused" and self.playback.audio_ready:
             self.calibration.active = False
+            self.calibration.target_speaker_id = None
             self.playback.generation += 1
             self.playback.status = "playing"
             self.playback.anchor_server_ms = server_now_ms() + PLAY_LEAD_MS
@@ -1132,8 +1271,14 @@ class SyncRoom:
             return
         if not self.playback.audio_ready:
             return
+        try:
+            pos_val = float(position_sec)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(pos_val):
+            return
         max_dur = self.playback.audio_duration_sec or 0.0
-        clamped = max(0.0, float(position_sec))
+        clamped = max(0.0, pos_val)
         if max_dur > 0:
             clamped = min(clamped, max(0.0, max_dur - 0.1))
 
@@ -1219,7 +1364,12 @@ class SyncRoom:
         if not self.can_control_room(actor_id):
             return
         if volume is not None:
-            self.master_volume = max(0.0, min(1.0, float(volume)))
+            try:
+                vol_val = float(volume)
+                if math.isfinite(vol_val):
+                    self.master_volume = max(0.0, min(1.0, vol_val))
+            except (TypeError, ValueError, OverflowError):
+                pass
         if muted is not None:
             self.master_muted = bool(muted)
         await self.broadcast_room_state()

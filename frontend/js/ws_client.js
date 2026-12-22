@@ -20,13 +20,74 @@ export class WSClient {
     this._reconnectTimer = null;
     this._intentionallyClosed = false;
     this._connectSeq = 0;
+    this._lastRxPerfMs = 0;
+    this._watchdogTimer = null;
+    this._visibilityHandler = null;
   }
 
   connect(roomCode, params) {
+    this.clockSync?.reset?.();
     this.roomCode = (roomCode || "STUDIO").trim().toUpperCase();
     this.params = params;
     this._intentionallyClosed = false;
+    this._attachVisibility();
     void this._openSocket();
+  }
+
+  _attachVisibility() {
+    if (
+      this._visibilityHandler ||
+      typeof document === "undefined" ||
+      typeof document.addEventListener !== "function"
+    ) {
+      return;
+    }
+    this._visibilityHandler = () => {
+      if (this.connected && document.visibilityState === "visible") {
+        this.clockSync?.triggerQuickResync?.(true);
+      }
+    };
+    document.addEventListener("visibilitychange", this._visibilityHandler);
+  }
+
+  _detachVisibility() {
+    if (
+      this._visibilityHandler &&
+      typeof document !== "undefined" &&
+      typeof document.removeEventListener === "function"
+    ) {
+      document.removeEventListener("visibilitychange", this._visibilityHandler);
+    }
+    this._visibilityHandler = null;
+  }
+
+  _startWatchdog(ws) {
+    this._stopWatchdog();
+    this._watchdogTimer = setInterval(() => {
+      if (!this.connected || this.ws !== ws || this._intentionallyClosed) {
+        this._stopWatchdog();
+        return;
+      }
+      if (performance.now() - this._lastRxPerfMs > 16000) {
+        this._stopWatchdog();
+        try {
+          ws.close(4000, "Pong/activity watchdog timeout");
+        } catch {
+          try {
+            ws.close();
+          } catch {
+            // Ignore
+          }
+        }
+      }
+    }, 5000);
+  }
+
+  _stopWatchdog() {
+    if (this._watchdogTimer !== null) {
+      clearInterval(this._watchdogTimer);
+      this._watchdogTimer = null;
+    }
   }
 
   _buildUrl(wsTicket = "") {
@@ -40,6 +101,7 @@ export class WSClient {
 
   async _openSocket() {
     const seq = ++this._connectSeq;
+    this._stopWatchdog();
     if (this._reconnectTimer !== null) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
@@ -65,15 +127,20 @@ export class WSClient {
     this.ws = ws;
 
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       this.connected = true;
       this.reconnectDelayMs = 500;
+      this._lastRxPerfMs = performance.now();
+      this._startWatchdog(ws);
       if (typeof this.onConnectionChange === "function") {
         this.onConnectionChange(true);
       }
-      this.clockSync.startInitialBurst();
+      this.clockSync?.startInitialBurst?.(true);
     };
 
     ws.onmessage = (event) => {
+      if (this.ws !== ws) return;
+      this._lastRxPerfMs = performance.now();
       let data;
       try {
         data = JSON.parse(event.data);
@@ -81,7 +148,7 @@ export class WSClient {
         return;
       }
       if (data.type === "sync_pong") {
-        this.clockSync.onPong(data);
+        this.clockSync?.onPong?.(data);
         return;
       }
       if (typeof this.onMessage === "function") {
@@ -90,12 +157,15 @@ export class WSClient {
     };
 
     ws.onclose = (event) => {
+      if (this.ws !== ws) return;
       const wasConnected = this.connected;
       this.connected = false;
-      this.clockSync.stop();
+      this._stopWatchdog();
+      this.clockSync?.stop?.();
 
       if (event.code === 4403 || event.code === 4404 || event.code === 4429) {
         this._intentionallyClosed = true;
+        this._detachVisibility();
         if (typeof this.onFatalClose === "function") {
           this.onFatalClose(event.code, event.reason || "");
         }
@@ -126,24 +196,35 @@ export class WSClient {
   }
 
   send(payload) {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    const openState =
+      typeof WebSocket !== "undefined" && WebSocket.OPEN !== undefined ? WebSocket.OPEN : 1;
+    if (!this.ws || this.ws.readyState !== openState) {
       return false;
     }
-    this.ws.send(JSON.stringify(payload));
-    return true;
+    try {
+      this.ws.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   close() {
     this._intentionallyClosed = true;
     this._connectSeq++;
-    this.clockSync.stop();
+    this._stopWatchdog();
+    this._detachVisibility();
+    this.clockSync?.reset?.();
     if (this._reconnectTimer !== null) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
     }
     if (this.ws) {
       try {
+        this.ws.onopen = null;
+        this.ws.onmessage = null;
         this.ws.onclose = null;
+        this.ws.onerror = null;
         this.ws.close();
       } catch {
         // Ignore

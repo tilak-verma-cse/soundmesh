@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import secrets
 from contextlib import asynccontextmanager
 from typing import Any
@@ -826,6 +827,25 @@ def _parse_device_type(raw: str | None) -> DeviceType:
     return "desktop"
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return num if math.isfinite(num) else default
+
+
 def _parse_tracks(raw_list: Any) -> list[Track]:
     tracks: list[Track] = []
     if not isinstance(raw_list, list):
@@ -896,10 +916,7 @@ async def _handle_room_ws(ws: WebSocket, room_code: str) -> None:
     raw_name = (qp.get("name") or "").strip()
     device_type = _parse_device_type(qp.get("device_type"))
     role = (qp.get("role") or "stereo").strip().lower()
-    try:
-        offset_ms = float(qp.get("offset_ms") or 0.0)
-    except ValueError:
-        offset_ms = 0.0
+    offset_ms = _safe_float(qp.get("offset_ms"), 0.0)
 
     if user:
         user_id = str(user["id"])
@@ -950,27 +967,24 @@ async def _handle_room_ws(ws: WebSocket, room_code: str) -> None:
 
             # CRITICAL FAST PATH for NTP clock synchronization
             if msg_type == "sync_ping":
-                t1 = config.server_now_ms()
-                await ws.send_json(
-                    {
-                        "type": "sync_pong",
-                        "seq": msg.get("seq", 0),
-                        "t0": msg.get("t0", 0),
-                        "t1": t1,
-                        "t2": config.server_now_ms(),
-                    }
-                )
+                await room.send_pong(speaker_id, ws, msg)
                 continue
 
             if msg_type == "telemetry":
                 await room.update_telemetry(
                     speaker_id=speaker_id,
-                    rtt_ms=float(msg.get("rtt_ms") or 0.0),
-                    drift_ms=float(msg.get("drift_ms") or 0.0),
+                    rtt_ms=_safe_float(msg.get("rtt_ms"), float("nan")),
+                    drift_ms=_safe_float(msg.get("drift_ms"), float("nan")),
                     sync_status=str(msg.get("sync_status") or "idle"),
                 )
             elif msg_type == "track_ready":
-                room.mark_track_ready(speaker_id, int(msg.get("generation") or -1))
+                raw_dur = msg.get("duration_sec")
+                dur = _safe_float(raw_dur, 0.0) if raw_dur is not None else None
+                room.mark_track_ready(
+                    speaker_id,
+                    _safe_int(msg.get("generation"), -1),
+                    duration_sec=dur if (dur is not None and dur > 0.0) else None,
+                )
             elif msg_type == "update_speaker":
                 target_id = str(msg.get("target_id") or speaker_id)
                 fields = msg.get("fields") if isinstance(msg.get("fields"), dict) else msg
@@ -1012,14 +1026,14 @@ async def _handle_room_ws(ws: WebSocket, room_code: str) -> None:
                 )
             elif msg_type == "play_index":
                 if room.can_control_room(speaker_id):
-                    await room.play_queue_index(int(msg.get("index", -1)))
+                    await room.play_queue_index(_safe_int(msg.get("index"), -1))
             elif msg_type == "remove_queue":
-                await room.remove_queue_item(speaker_id, int(msg.get("index", -1)))
+                await room.remove_queue_item(speaker_id, _safe_int(msg.get("index"), -1))
             elif msg_type == "move_queue":
                 await room.move_queue_item(
                     speaker_id,
-                    int(msg.get("from_index", -1)),
-                    int(msg.get("to_index", -1)),
+                    _safe_int(msg.get("from_index"), -1),
+                    _safe_int(msg.get("to_index"), -1),
                 )
             elif msg_type == "clear_queue":
                 await room.clear_queue(speaker_id)
@@ -1028,7 +1042,7 @@ async def _handle_room_ws(ws: WebSocket, room_code: str) -> None:
             elif msg_type == "resume":
                 await room.resume(speaker_id)
             elif msg_type == "seek":
-                await room.seek(speaker_id, float(msg.get("position_sec") or 0.0))
+                await room.seek(speaker_id, _safe_float(msg.get("position_sec"), float("nan")))
             elif msg_type == "next":
                 await room.next_track(speaker_id)
             elif msg_type == "prev":
@@ -1042,9 +1056,14 @@ async def _handle_room_ws(ws: WebSocket, room_code: str) -> None:
             elif msg_type == "set_master_volume":
                 vol = msg.get("volume")
                 muted = msg.get("muted")
+                parsed_vol: float | None = None
+                if vol is not None:
+                    candidate = _safe_float(vol, float("nan"))
+                    if math.isfinite(candidate):
+                        parsed_vol = candidate
                 await room.set_master_volume(
                     speaker_id,
-                    volume=float(vol) if vol is not None else None,
+                    volume=parsed_vol,
                     muted=bool(muted) if muted is not None else None,
                 )
             elif msg_type == "set_allow_guest_control":
@@ -1058,9 +1077,19 @@ async def _handle_room_ws(ws: WebSocket, room_code: str) -> None:
                     target = str(msg.get("target_id") or speaker_id)
                     await room.identify_speaker(speaker_id, target)
             elif msg_type == "set_calibration":
-                await room.set_calibration(speaker_id, bool(msg.get("active", False)))
+                raw_target = msg.get("target_speaker_id")
+                target_id = (
+                    raw_target.strip()
+                    if isinstance(raw_target, str) and raw_target.strip()
+                    else None
+                )
+                await room.set_calibration(
+                    speaker_id,
+                    bool(msg.get("active", False)),
+                    target_speaker_id=target_id,
+                )
             elif msg_type == "upvote_queue":
-                await room.upvote_queue_item(speaker_id, int(msg.get("index", -1)))
+                await room.upvote_queue_item(speaker_id, _safe_int(msg.get("index"), -1))
             elif msg_type == "send_reaction":
                 if rate_limiter.allow(f"ws_react:{speaker_id}", limit=6, window_sec=3.0):
                     await room.send_reaction(speaker_id, str(msg.get("emoji") or ""))

@@ -40,18 +40,13 @@ export class SyncAudioEngine {
     this.unlocked = false;
 
     // Speaker & room state
+    this.speakerId = null;
     this.role = "stereo";
     this.speakerVolume = 1.0;
     this.speakerMuted = false;
     this.masterVolume = 1.0;
     this.masterMuted = false;
-    let initialOffset = 0.0;
-    try {
-      initialOffset = Number(localStorage.getItem("soundmesh_offset_ms") || "0") || 0.0;
-    } catch {
-      initialOffset = 0.0;
-    }
-    this.offsetMs = Math.max(-500, Math.min(500, initialOffset));
+    this.offsetMs = 0.0;
 
     // Spatial & EQ state
     this.posX = 0.0;
@@ -89,13 +84,25 @@ export class SyncAudioEngine {
     this._activeSource = null;
     this._activeSourceGain = null;
     this._activeRate = 1.0;
-    this._lastRateCtxTime = 0;
+    this._prevRate = 1.0;
+    this._rateStartCtxTime = 0;
+    this._rateTau = 0;
     this._integratedBufferPos = 0;
+
+    // Single-schedule & decode deduplication
+    this._applySeq = 0;
+    this._pendingForceResync = false;
+    this._loadingVideoId = null;
+    this._loadingPromise = null;
+    this._scheduledGeneration = -1;
 
     // Streaming audio mode
     this._audioEl = null;
     this._mediaSource = null;
     this._streamingReadyUrl = null;
+    this._streamStartTimer = null;
+    this._streamReadyCleanup = null;
+    this._streamLastSeekPerfMs = 0;
 
     // Direct YouTube IFrame Fallback Sync Engine (used when cloud servers are yt-dlp throttled)
     this._ytPlayer = null;
@@ -105,20 +112,35 @@ export class SyncAudioEngine {
     this._ytPlayerPromise = null;
     this._ytStartTimer = null;
     this._ytLastSeekPerfMs = 0;
+    this._ytSeekLeadSec = 0.08;
+    this._ytPendingSeek = null;
+    this._ytPendingReady = null;
+    this._ytReadyTimer = null;
+    this._ytScheduledGeneration = -1;
+    this._ytActive = false;
 
     // Playback state mirror
     this.playbackState = null;
     this.syncStatus = "needs_unlock";
     this.lastDriftMs = 0;
     this._driftTimer = null;
+    this._lastTelemetryPerfMs = 0;
+    this._lastTelemetryStatus = null;
 
     // Calibration metronome
-    this.calibrationState = { active: false, anchor_server_ms: 0, interval_ms: 1000 };
+    this.calibrationState = {
+      active: false,
+      anchor_server_ms: 0,
+      interval_ms: 1000,
+      target_speaker_id: null,
+    };
     this._calTimer = null;
     this._calNextIndex = -1;
 
     this._wakeLock = null;
     this._vizBins = new Uint8Array(64);
+    this._unsubClockSync =
+      this.clockSync?.addSyncListener?.((info) => this.onClockSyncUpdate(info)) || null;
   }
 
   // ------------------------------------------------------------------
@@ -128,7 +150,7 @@ export class SyncAudioEngine {
   unlock() {
     const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
     if (!this.audioCtx) {
-      this.audioCtx = new AudioCtx({ latencyHint: "interactive" });
+      this.audioCtx = new AudioCtx({ latencyHint: "playback" });
       this.calibrator = new AcousticCalibrator(this.audioCtx, this.clockSync);
       this._buildGraph();
     }
@@ -152,6 +174,7 @@ export class SyncAudioEngine {
     this._requestWakeLock();
     this._registerMediaSessionHandlers();
     this._startLoops();
+    void this._ensureYtPlayer();
 
     if (this.playbackState) {
       this.applyPlaybackState(this.playbackState, true);
@@ -247,7 +270,7 @@ export class SyncAudioEngine {
 
   _startLoops() {
     if (this._driftTimer === null) {
-      this._driftTimer = setInterval(() => this._runDriftCheck(), 500);
+      this._driftTimer = setInterval(() => this._runDriftCheck(), 1000);
     }
     if (this._calTimer === null) {
       this._calTimer = setInterval(() => this._scheduleCalibrationClicks(), 50);
@@ -415,18 +438,22 @@ export class SyncAudioEngine {
     }
   }
 
+  setSpeakerId(speakerId) {
+    this.speakerId = speakerId ? String(speakerId) : null;
+  }
+
   setOffsetMs(ms) {
     const clamped = Math.max(-500, Math.min(500, Number(ms) || 0));
     const delta = Math.abs(clamped - this.offsetMs);
     this.offsetMs = clamped;
-    try {
-      localStorage.setItem("soundmesh_offset_ms", String(clamped));
-    } catch {
-      // Ignore storage errors
-    }
     if (this.unlocked && this.playbackState && this.playbackState.status === "playing") {
-      if (delta >= 12) this._reschedulePlaying(true);
-      else this._runDriftCheck();
+      if (this.playbackState.use_yt_iframe) {
+        if (delta >= 25) void this._applyYtPlayback(this.playbackState, true, null);
+        else this._runDriftCheck();
+      } else {
+        if (delta >= 25) this._reschedulePlaying(true);
+        else this._runDriftCheck();
+      }
     }
   }
 
@@ -439,30 +466,133 @@ export class SyncAudioEngine {
     return 0;
   }
 
-  _getCtxPerfAnchor() {
-    const ctx = this.audioCtx;
-    if (!ctx) return { ctxTime: 0, perfMs: performance.now(), hasOutputTs: false };
-    if (typeof ctx.getOutputTimestamp === "function") {
-      try {
-        const ts = ctx.getOutputTimestamp();
-        if (
-          ts &&
-          typeof ts.contextTime === "number" &&
-          ts.contextTime > 0 &&
-          typeof ts.performanceTime === "number" &&
-          ts.performanceTime > 0
-        ) {
-          return { ctxTime: ts.contextTime, perfMs: ts.performanceTime, hasOutputTs: true };
+  _getValidOutputTimestamp() {
+    if (!this.audioCtx || typeof this.audioCtx.getOutputTimestamp !== "function") {
+      return null;
+    }
+    try {
+      const ts = this.audioCtx.getOutputTimestamp();
+      if (
+        ts &&
+        Number.isFinite(ts.contextTime) &&
+        Number.isFinite(ts.performanceTime) &&
+        ts.contextTime > 0 &&
+        ts.performanceTime > 0 &&
+        Math.abs(performance.now() - ts.performanceTime) < 5000
+      ) {
+        return { contextTime: ts.contextTime, performanceTime: ts.performanceTime };
+      }
+    } catch {
+      // Ignore uninitialized / unsupported errors
+    }
+    return null;
+  }
+
+  _outputPerfMsToCtxTime(targetPerfMs) {
+    const ts = this._getValidOutputTimestamp();
+    if (ts) {
+      return ts.contextTime + (targetPerfMs - ts.performanceTime) / 1000.0;
+    }
+    return (
+      this.audioCtx.currentTime +
+      (targetPerfMs - this._getHwLatencySec() * 1000.0 - performance.now()) / 1000.0
+    );
+  }
+
+  _ctxTimeToOutputPerfMs(ctxTime) {
+    const ts = this._getValidOutputTimestamp();
+    if (ts) {
+      return ts.performanceTime + (ctxTime - ts.contextTime) * 1000.0;
+    }
+    return (
+      performance.now() +
+      this._getHwLatencySec() * 1000.0 +
+      (ctxTime - this.audioCtx.currentTime) * 1000.0
+    );
+  }
+
+  onClockSyncUpdate(info) {
+    if (!info || !this.clockSync?.isSynced()) return;
+
+    const pb = this.playbackState;
+    const deltaAbs = Math.abs(Number(info.offsetDeltaMs) || 0);
+    const sampleCount = Number(info.sampleCount) || 0;
+
+    if (this.unlocked && pb && pb.status === "playing" && pb.audio_ready) {
+      if (pb.use_yt_iframe) {
+        const notStarted = this._ytScheduledGeneration !== pb.generation;
+        if (notStarted || deltaAbs >= 120) {
+          void this._applyYtPlayback(pb, true, null);
+        } else if (info.justSynced || deltaAbs >= 5 || (sampleCount <= 6 && deltaAbs >= 2)) {
+          this._runDriftCheck();
         }
-      } catch {
-        // Ignore unsupported getOutputTimestamp errors
+      } else if (pb.use_streaming) {
+        const notStarted =
+          this._scheduledGeneration !== pb.generation ||
+          (Boolean(this._audioEl?.paused) && this._streamStartTimer === null);
+        if (notStarted || deltaAbs >= 120) {
+          this._reschedulePlaying(true);
+        } else if (info.justSynced || deltaAbs >= 5 || (sampleCount <= 6 && deltaAbs >= 2)) {
+          this._runDriftCheck();
+        }
+      } else {
+        const notStarted = !this._activeSource;
+        if (notStarted || deltaAbs >= 120) {
+          this._reschedulePlaying(true);
+        } else if (info.justSynced || deltaAbs >= 5 || (sampleCount <= 6 && deltaAbs >= 2)) {
+          this._runDriftCheck();
+        }
       }
     }
-    return {
-      ctxTime: ctx.currentTime,
-      perfMs: performance.now() + this._getHwLatencySec() * 1000.0,
-      hasOutputTs: false,
+
+    if (this.calibrationState?.active && (info.justSynced || deltaAbs >= 5)) {
+      this._calNextIndex = -1;
+      this._scheduleCalibrationClicks();
+    }
+  }
+
+  releaseBuffers() {
+    if (this._fetchAbort) {
+      this._fetchAbort.abort();
+      this._fetchAbort = null;
+    }
+    if (this._prefetchAbort) {
+      this._prefetchAbort.abort();
+      this._prefetchAbort = null;
+    }
+    this._loadingVideoId = null;
+    this._loadingPromise = null;
+    this.currentBuffer = null;
+    this.currentVideoId = null;
+    this._predecodedBuffer = null;
+    this._predecodedVideoId = null;
+    this._streamingReadyUrl = null;
+  }
+
+  stopAll() {
+    this._applySeq += 1;
+    this._pendingForceResync = false;
+    this._stopPlaybackNodes();
+    this._pauseYt();
+    if (this._driftTimer !== null) {
+      clearInterval(this._driftTimer);
+      this._driftTimer = null;
+    }
+    if (this._calTimer !== null) {
+      clearInterval(this._calTimer);
+      this._calTimer = null;
+    }
+    this.releaseBuffers();
+    this.calibrationState = {
+      active: false,
+      anchor_server_ms: 0,
+      interval_ms: 1000,
+      target_speaker_id: null,
     };
+    this._calNextIndex = -1;
+    this.playbackState = null;
+    this.syncStatus = this.unlocked ? "idle" : "needs_unlock";
+    this.lastDriftMs = 0;
   }
 
   // ------------------------------------------------------------------
@@ -498,14 +628,18 @@ export class SyncAudioEngine {
   }
 
   async applyPlaybackState(pb, forceResync = false) {
+    const seq = ++this._applySeq;
+    this._pendingForceResync = this._pendingForceResync || Boolean(forceResync);
     const prev = this.playbackState;
     this.playbackState = pb ? { ...pb } : null;
 
     if (!pb || pb.status === "stopped" || !pb.track) {
+      this._pendingForceResync = false;
+      this._abortDecodedFetch();
       this._stopPlaybackNodes();
       this._pauseYt();
       this.syncStatus = this.unlocked ? "idle" : "needs_unlock";
-      this._emitTelemetry(0);
+      this._emitTelemetry(0, true);
       return;
     }
 
@@ -516,12 +650,17 @@ export class SyncAudioEngine {
       return;
     }
 
+    this._startLoops();
+
     if (this.audioCtx && this.audioCtx.state === "suspended") {
       this.audioCtx.resume().catch(() => {});
     }
 
     if (pb.audio_ready && pb.use_yt_iframe) {
-      await this._applyYtPlayback(pb, forceResync, prev);
+      this._abortDecodedFetch();
+      this.currentBuffer = null;
+      this.currentVideoId = null;
+      await this._applyYtPlayback(pb, this._pendingForceResync, prev, seq);
       return;
     }
 
@@ -529,46 +668,93 @@ export class SyncAudioEngine {
 
     if (pb.audio_ready && pb.audio_url) {
       if (pb.use_streaming) {
-        this._prepareStreamingAudio(pb);
-      } else if (this.currentVideoId !== pb.track.video_id || !this.currentBuffer) {
-        // Check gapless pre-decoded buffer first!
-        if (this._predecodedVideoId === pb.track.video_id && this._predecodedBuffer) {
-          this.currentBuffer = this._predecodedBuffer;
-          this.currentVideoId = pb.track.video_id;
-          this._predecodedBuffer = null;
-          this._predecodedVideoId = null;
-          if (typeof this.onReady === "function") this.onReady(pb.generation);
-        } else {
-          await this._loadDecodedAudio(pb.track.video_id, pb.audio_url, pb.generation);
+        this._abortDecodedFetch();
+        this._stopActiveDecodedSource();
+        this.currentBuffer = null;
+        this.currentVideoId = null;
+        const fullStreamUrl = apiUrl(pb.audio_url);
+        if (pb.status === "loading" || this._streamingReadyUrl !== fullStreamUrl) {
+          await this._prepareStreamingAudio(pb);
         }
-      } else if (pb.status === "loading" && typeof this.onReady === "function") {
-        this.onReady(pb.generation);
+      } else {
+        if (this._loadingVideoId && this._loadingVideoId !== pb.track.video_id) {
+          this._abortDecodedFetch();
+        }
+        if (this.currentVideoId !== pb.track.video_id || !this.currentBuffer) {
+          // Check gapless pre-decoded buffer first!
+          if (this._predecodedVideoId === pb.track.video_id && this._predecodedBuffer) {
+            this.currentBuffer = this._predecodedBuffer;
+            this.currentVideoId = pb.track.video_id;
+            this._predecodedBuffer = null;
+            this._predecodedVideoId = null;
+            if (typeof this.onReady === "function") {
+              this.onReady(pb.generation, this.currentBuffer.duration);
+            }
+          } else if (this._loadingVideoId === pb.track.video_id && this._loadingPromise) {
+            await this._loadingPromise;
+          } else {
+            await this._loadDecodedAudio(pb.track.video_id, pb.audio_url, pb.generation);
+          }
+        } else if (pb.status === "loading" && typeof this.onReady === "function") {
+          this.onReady(pb.generation, this.currentBuffer?.duration || 0);
+        }
       }
     } else if (pb.status === "loading") {
+      this._abortDecodedFetch();
       this._stopPlaybackNodes();
       this.syncStatus = "buffering";
-      this._emitTelemetry(0);
+      this._emitTelemetry(0, true);
       return;
     }
 
+    if (seq !== this._applySeq) return;
+
     const latest = this.playbackState;
-    if (!latest || latest.generation !== pb.generation) {
-      if (!latest || latest.status !== "playing") return;
-    }
+    if (!latest || !latest.track || latest.status === "stopped") return;
 
     if (latest.status === "paused") {
+      this._pendingForceResync = false;
       this._stopPlaybackNodes();
       this.syncStatus = "idle";
-      this._emitTelemetry(0);
+      this._emitTelemetry(0, true);
       return;
     }
 
     if (latest.status === "playing" && latest.audio_ready) {
-      const sameGeneration = prev && prev.generation === latest.generation && prev.status === "playing";
-      if (!sameGeneration || forceResync || (!this._activeSource && !latest.use_streaming)) {
-        this._reschedulePlaying(forceResync);
+      if (
+        !latest.use_streaming &&
+        !latest.use_yt_iframe &&
+        latest.track.video_id !== this.currentVideoId
+      ) {
+        return;
+      }
+
+      const resync = this._pendingForceResync;
+      this._pendingForceResync = false;
+
+      if (latest.use_streaming) {
+        if (
+          resync ||
+          this._scheduledGeneration !== latest.generation ||
+          (Boolean(this._audioEl?.paused) && this._streamStartTimer === null)
+        ) {
+          this._reschedulePlaying(resync);
+        }
+      } else if (!latest.use_yt_iframe) {
+        if (resync || !this._activeSource || this._scheduledGeneration !== latest.generation) {
+          this._reschedulePlaying(resync);
+        }
       }
     }
+  }
+
+  _abortDecodedFetch() {
+    if (this._fetchAbort) {
+      this._fetchAbort.abort();
+      this._fetchAbort = null;
+    }
+    this._loadingVideoId = null;
+    this._loadingPromise = null;
   }
 
   async _loadDecodedAudio(videoId, audioUrl, generation) {
@@ -580,38 +766,70 @@ export class SyncAudioEngine {
 
     const controller = new AbortController();
     this._fetchAbort = controller;
+    this._loadingVideoId = videoId;
     this.syncStatus = "buffering";
-    this._emitTelemetry(0);
+    this._emitTelemetry(0, true);
 
-    try {
-      const resp = await fetch(apiUrl(audioUrl), { signal: controller.signal });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const arrBuf = await resp.arrayBuffer();
-      if (controller.signal.aborted) return;
+    const isStaleLoad = () =>
+      controller.signal.aborted ||
+      Boolean(this.playbackState?.use_yt_iframe) ||
+      Boolean(this.playbackState?.use_streaming) ||
+      this.playbackState?.status === "stopped" ||
+      this.playbackState?.track?.video_id !== videoId;
 
-      this.currentBuffer = null;
-      this.currentVideoId = null;
+    let settled = false;
+    let loadPromise = null;
+    loadPromise = (async () => {
+      try {
+        const resp = await fetch(apiUrl(audioUrl), { signal: controller.signal });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const arrBuf = await resp.arrayBuffer();
+        if (isStaleLoad()) return;
 
-      const decoded = await this.audioCtx.decodeAudioData(arrBuf);
-      if (controller.signal.aborted) return;
+        this.currentBuffer = null;
+        this.currentVideoId = null;
 
-      this.currentBuffer = decoded;
-      this.currentVideoId = videoId;
-      this._fetchAbort = null;
+        const decoded = await this.audioCtx.decodeAudioData(arrBuf);
+        if (isStaleLoad()) return;
 
-      if (typeof this.onReady === "function") this.onReady(generation);
+        this.currentBuffer = decoded;
+        this.currentVideoId = videoId;
 
-      if (this.playbackState && this.playbackState.status === "playing" && this.playbackState.audio_ready) {
-        this._reschedulePlaying(true);
+        if (typeof this.onReady === "function") {
+          this.onReady(generation, decoded.duration);
+        }
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        console.error("Audio decode failed:", err);
+        this.syncStatus = "buffering";
+        this._emitTelemetry(0, true);
+      } finally {
+        settled = true;
+        if (this._fetchAbort === controller) {
+          this._fetchAbort = null;
+        }
+        if (this._loadingPromise === loadPromise) {
+          this._loadingPromise = null;
+          this._loadingVideoId = null;
+        }
       }
-    } catch (err) {
-      if (err && err.name === "AbortError") return;
-      console.error("Audio decode failed:", err);
-      this.syncStatus = "buffering";
+    })();
+
+    if (settled) {
+      if (this._fetchAbort === controller) {
+        this._fetchAbort = null;
+      }
+      if (this._loadingVideoId === videoId) {
+        this._loadingVideoId = null;
+      }
+      this._loadingPromise = null;
+    } else {
+      this._loadingPromise = loadPromise;
     }
+    await loadPromise;
   }
 
-  _prepareStreamingAudio(pb) {
+  async _prepareStreamingAudio(pb) {
     if (!this._audioEl) {
       this._audioEl = document.createElement("audio");
       this._audioEl.crossOrigin = "anonymous";
@@ -621,18 +839,96 @@ export class SyncAudioEngine {
     }
 
     const fullUrl = apiUrl(pb.audio_url);
+    if (this._streamingReadyUrl === fullUrl) {
+      if (pb.status !== "loading") {
+        return;
+      }
+      if (this._audioEl.readyState >= 2) {
+        if (typeof this.onReady === "function") {
+          this.onReady(pb.generation);
+        }
+        return;
+      }
+    }
+
+    if (this._streamReadyCleanup) {
+      this._streamReadyCleanup();
+      this._streamReadyCleanup = null;
+    }
+
     if (this._streamingReadyUrl !== fullUrl) {
       this._streamingReadyUrl = fullUrl;
       this._audioEl.src = fullUrl;
       this._audioEl.load();
     }
 
-    if (typeof this.onReady === "function") {
-      this.onReady(pb.generation);
+    if (this._audioEl.readyState >= 3) {
+      if (typeof this.onReady === "function") {
+        this.onReady(pb.generation);
+      }
+      return;
     }
+
+    await new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        this._audioEl?.removeEventListener?.("canplay", onCanPlay);
+        this._audioEl?.removeEventListener?.("loadeddata", onLoadedData);
+        this._audioEl?.removeEventListener?.("error", onError);
+        if (this._streamReadyCleanup === cancel) {
+          this._streamReadyCleanup = null;
+        }
+      };
+
+      const finish = (fireReady) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (
+          fireReady &&
+          this.playbackState?.generation === pb.generation &&
+          typeof this.onReady === "function"
+        ) {
+          this.onReady(pb.generation);
+        }
+        resolve();
+      };
+
+      const cancel = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+
+      const onCanPlay = () => finish(true);
+      const onLoadedData = () => {
+        if (this._audioEl && this._audioEl.readyState >= 2) {
+          finish(true);
+        }
+      };
+      const onError = () => {
+        if (this._streamingReadyUrl === fullUrl) {
+          this._streamingReadyUrl = null;
+        }
+        finish(false);
+      };
+
+      this._streamReadyCleanup = cancel;
+      this._audioEl.addEventListener?.("canplay", onCanPlay, { once: true });
+      this._audioEl.addEventListener?.("loadeddata", onLoadedData);
+      this._audioEl.addEventListener?.("error", onError, { once: true });
+      timer = setTimeout(() => finish(true), 4500);
+    });
   }
 
-  _stopPlaybackNodes() {
+  _stopActiveDecodedSource() {
     if (this._activeSource) {
       const oldSrc = this._activeSource;
       const oldGain = this._activeSourceGain;
@@ -641,16 +937,30 @@ export class SyncAudioEngine {
       try {
         if (oldGain && this.audioCtx) {
           const now = this.audioCtx.currentTime;
-          oldGain.gain.setValueAtTime(oldGain.gain.value, now);
-          oldGain.gain.linearRampToValueAtTime(0, now + 0.018);
-          oldSrc.stop(now + 0.022);
+          oldGain.gain.cancelScheduledValues?.(now);
+          oldGain.gain.setValueAtTime?.(oldGain.gain.value, now);
+          oldGain.gain.linearRampToValueAtTime?.(0, now + 0.018);
+          oldSrc.stop?.(now + 0.022);
         } else {
-          oldSrc.stop();
+          oldSrc.stop?.();
         }
       } catch {
         // Ignore
       }
     }
+  }
+
+  _stopPlaybackNodes() {
+    this._scheduledGeneration = -1;
+    if (this._streamStartTimer !== null) {
+      clearTimeout(this._streamStartTimer);
+      this._streamStartTimer = null;
+    }
+    if (this._streamReadyCleanup) {
+      this._streamReadyCleanup();
+      this._streamReadyCleanup = null;
+    }
+    this._stopActiveDecodedSource();
     if (this._audioEl && !this._audioEl.paused) {
       this._audioEl.pause();
     }
@@ -660,7 +970,14 @@ export class SyncAudioEngine {
     const pb = this.playbackState;
     if (!pb || pb.status !== "playing" || !this.unlocked || !this.audioCtx) return;
 
+    if (!this.clockSync?.isSynced()) {
+      this.syncStatus = "syncing";
+      this._emitTelemetry(0, true);
+      return;
+    }
+
     if (pb.use_streaming) {
+      this._stopActiveDecodedSource();
       this._rescheduleStreaming(pb);
       return;
     }
@@ -670,39 +987,50 @@ export class SyncAudioEngine {
     this._stopPlaybackNodes();
 
     const ctx = this.audioCtx;
-    const anchor = this._getCtxPerfAnchor();
     const targetStartPerfMs = pb.anchor_server_ms - this.clockSync.offsetMs + this.offsetMs;
-    const targetCtxTime = anchor.ctxTime + (targetStartPerfMs - anchor.perfMs) / 1000.0;
-    const delaySec = targetCtxTime - ctx.currentTime;
+    const idealWhenCtx = this._outputPerfMsToCtxTime(targetStartPerfMs);
+    const nowCtx = ctx.currentTime;
     const rate = pb.playback_rate || 1.0;
 
     let whenCtxTime;
     let startOffsetSec;
-    if (delaySec >= 0) {
-      whenCtxTime = targetCtxTime;
-      startOffsetSec = Math.max(0, pb.anchor_position_sec);
+    if (idealWhenCtx >= nowCtx) {
+      whenCtxTime = idealWhenCtx;
+      startOffsetSec = Math.max(0, pb.anchor_position_sec || 0);
     } else {
-      const safetyLead = 0.035;
-      whenCtxTime = ctx.currentTime + safetyLead;
-      startOffsetSec = Math.max(0, pb.anchor_position_sec + (-delaySec + safetyLead) * rate);
+      const safetyLead = 0.045;
+      whenCtxTime = nowCtx + safetyLead;
+      startOffsetSec = Math.max(
+        0,
+        (pb.anchor_position_sec || 0) + (whenCtxTime - idealWhenCtx) * rate
+      );
     }
 
     if (startOffsetSec >= this.currentBuffer.duration) {
       this.syncStatus = "idle";
+      this._emitTelemetry(0, true);
       return;
     }
 
     const src = ctx.createBufferSource();
     src.buffer = this.currentBuffer;
-    src.playbackRate.setValueAtTime(rate, ctx.currentTime);
+    src.playbackRate.setValueAtTime(rate, nowCtx);
 
     const srcGain = ctx.createGain();
     if (fadeIn) {
       srcGain.gain.setValueAtTime(0, whenCtxTime);
       srcGain.gain.linearRampToValueAtTime(1, whenCtxTime + 0.02);
     } else {
-      srcGain.gain.setValueAtTime(1, ctx.currentTime);
+      srcGain.gain.setValueAtTime(1, nowCtx);
     }
+
+    src.onended = () => {
+      if (this._activeSource === src) {
+        this._activeSource = null;
+        this._activeSourceGain = null;
+        this._scheduledGeneration = -1;
+      }
+    };
 
     src.connect(srcGain);
     srcGain.connect(this.splitter);
@@ -710,27 +1038,80 @@ export class SyncAudioEngine {
 
     this._activeSource = src;
     this._activeSourceGain = srcGain;
+    this._rateStartCtxTime = whenCtxTime;
+    this._prevRate = rate;
     this._activeRate = rate;
-    this._lastRateCtxTime = whenCtxTime;
+    this._rateTau = 0;
     this._integratedBufferPos = startOffsetSec;
+    this._scheduledGeneration = pb.generation;
     this.syncStatus = "locked";
     this.lastDriftMs = 0;
-    this._emitTelemetry(0);
+    this._emitTelemetry(0, true);
   }
 
   _rescheduleStreaming(pb) {
     if (!this._audioEl) return;
-    const hwLatencySec = this._getHwLatencySec();
-    const effectiveServerNow =
-      this.clockSync.getServerTimeMs() - this.offsetMs + hwLatencySec * 1000;
-    const expectedPos =
-      pb.anchor_position_sec +
-      Math.max(0, (effectiveServerNow - pb.anchor_server_ms) / 1000.0) * (pb.playback_rate || 1.0);
-    this._audioEl.currentTime = Math.max(0, expectedPos);
-    this._audioEl.playbackRate = pb.playback_rate || 1.0;
-    this._audioEl.preservesPitch = true;
-    this._audioEl.play().catch(() => {});
-    this.syncStatus = "locked";
+    if (!this.clockSync?.isSynced()) {
+      this.syncStatus = "syncing";
+      this._emitTelemetry(0, true);
+      return;
+    }
+
+    if (this._streamStartTimer !== null) {
+      clearTimeout(this._streamStartTimer);
+      this._streamStartTimer = null;
+    }
+
+    const hwLatencyMs = this._getHwLatencySec() * 1000.0;
+    const targetStartPerfMs =
+      pb.anchor_server_ms - this.clockSync.offsetMs + this.offsetMs - hwLatencyMs;
+    const delayMs = targetStartPerfMs - performance.now();
+    const rate = pb.playback_rate || 1.0;
+
+    this._scheduledGeneration = pb.generation;
+
+    if (delayMs > 20) {
+      try {
+        this._audioEl.pause?.();
+        this._audioEl.currentTime = Math.max(0, pb.anchor_position_sec || 0);
+      } catch {
+        // Ignore seek before metadata
+      }
+      this.syncStatus = "syncing";
+      this._emitTelemetry(0, true);
+
+      this._streamStartTimer = setTimeout(() => {
+        this._streamStartTimer = null;
+        const latest = this.playbackState;
+        if (!latest || latest.generation !== pb.generation || latest.status !== "playing") {
+          return;
+        }
+        const expectedPos = this.getExpectedPositionSec(true);
+        try {
+          this._audioEl.currentTime = Math.max(0, expectedPos);
+        } catch {
+          // Ignore
+        }
+        this._audioEl.playbackRate = latest.playback_rate || 1.0;
+        this._audioEl.preservesPitch = true;
+        this._audioEl.play?.().catch(() => {});
+        this.syncStatus = "locked";
+        this._emitTelemetry(0, true);
+      }, delayMs);
+    } else {
+      const expectedPos =
+        (pb.anchor_position_sec || 0) + Math.max(0, -delayMs / 1000.0) * rate;
+      try {
+        this._audioEl.currentTime = Math.max(0, expectedPos);
+      } catch {
+        // Ignore
+      }
+      this._audioEl.playbackRate = rate;
+      this._audioEl.preservesPitch = true;
+      this._audioEl.play?.().catch(() => {});
+      this.syncStatus = "locked";
+      this._emitTelemetry(0, true);
+    }
   }
 
   // ------------------------------------------------------------------
@@ -793,6 +1174,32 @@ export class SyncAudioEngine {
               this._applyYtVolume();
               resolve(this._ytPlayer);
             },
+            onStateChange: (ev) => {
+              const state = ev?.data;
+              if (this._ytPendingReady && (state === 5 || state === 2 || state === 1)) {
+                const pending = this._ytPendingReady;
+                this._ytPendingReady = null;
+                if (this._ytReadyTimer !== null) {
+                  clearTimeout(this._ytReadyTimer);
+                  this._ytReadyTimer = null;
+                }
+                pending.resolve(true);
+              }
+            },
+            onError: (ev) => {
+              console.warn("YouTube IFrame player error:", ev?.data);
+              if (this._ytPendingReady) {
+                const pending = this._ytPendingReady;
+                this._ytPendingReady = null;
+                if (this._ytReadyTimer !== null) {
+                  clearTimeout(this._ytReadyTimer);
+                  this._ytReadyTimer = null;
+                }
+                pending.resolve(false);
+              }
+              this.syncStatus = "idle";
+              this._emitTelemetry(0, true);
+            },
           },
         });
       });
@@ -800,10 +1207,34 @@ export class SyncAudioEngine {
     return this._ytPlayerPromise;
   }
 
+  _clearYtReadyWaiter(resolveValue = false) {
+    if (this._ytReadyTimer !== null) {
+      clearTimeout(this._ytReadyTimer);
+      this._ytReadyTimer = null;
+    }
+    if (this._ytPendingReady) {
+      const pending = this._ytPendingReady;
+      this._ytPendingReady = null;
+      pending.resolve(resolveValue);
+    }
+  }
+
   _pauseYt() {
+    const hadYt =
+      this._ytStartTimer !== null ||
+      this._ytPendingReady !== null ||
+      this._ytScheduledGeneration !== -1 ||
+      this._ytActive;
     if (this._ytStartTimer !== null) {
       clearTimeout(this._ytStartTimer);
       this._ytStartTimer = null;
+    }
+    this._clearYtReadyWaiter(false);
+    this._ytPendingSeek = null;
+    this._ytScheduledGeneration = -1;
+    this._ytActive = false;
+    if (hadYt) {
+      this._scheduledGeneration = -1;
     }
     if (this._ytReady && this._ytPlayer) {
       try {
@@ -814,67 +1245,145 @@ export class SyncAudioEngine {
     }
   }
 
-  async _applyYtPlayback(pb, forceResync, prev) {
+  async _applyYtPlayback(pb, forceResync, prev, seq = null) {
+    if (seq === null) {
+      seq = ++this._applySeq;
+    }
+
+    const vid = pb.track.video_id;
+    if (
+      pb.status === "playing" &&
+      this._ytReady &&
+      this._ytPlayer &&
+      this._ytLoadedVideoId === vid &&
+      this._ytScheduledGeneration === pb.generation &&
+      !forceResync
+    ) {
+      this._pendingForceResync = false;
+      return;
+    }
+
     this._stopPlaybackNodes();
     this._pauseYt();
 
     if (!this._ytReady) {
       this.syncStatus = "buffering";
-      this._emitTelemetry(0);
+      this._emitTelemetry(0, true);
       await Promise.race([this._ensureYtPlayer(), new Promise((r) => setTimeout(r, 2000))]);
     }
 
-    if (!this._ytReady || !this._ytPlayer || this.playbackState?.generation !== pb.generation) {
-      if (this.playbackState?.generation === pb.generation) {
-        this.syncStatus = "error";
-        this._emitTelemetry(0);
+    if (
+      seq !== this._applySeq ||
+      !this.playbackState ||
+      this.playbackState.generation !== pb.generation ||
+      this.playbackState.status !== pb.status
+    ) {
+      return;
+    }
+
+    if (!this._ytReady || !this._ytPlayer) {
+      if (pb.status === "loading" && typeof this.onReady === "function") {
+        this.onReady(pb.generation);
       }
       return;
     }
 
     this._applyYtVolume();
-    const vid = pb.track.video_id;
     const isNewTrack = this._ytLoadedVideoId !== vid;
 
     if (pb.status === "loading") {
-      if (isNewTrack) {
+      this._pendingForceResync = false;
+      if (!isNewTrack && [5, 2, 1].includes(this._ytPlayer.getPlayerState?.())) {
+        if (typeof this.onReady === "function") {
+          this.onReady(pb.generation);
+        }
+        return;
+      }
+
+      const readyOk = await new Promise((resolve) => {
+        this._clearYtReadyWaiter(false);
+        this._ytPendingReady = { generation: pb.generation, videoId: vid, resolve };
+        this._ytReadyTimer = setTimeout(() => {
+          if (this._ytPendingReady?.generation === pb.generation) {
+            this._ytPendingReady = null;
+            this._ytReadyTimer = null;
+            resolve(true);
+          }
+        }, 1500);
+
         this._ytLoadedVideoId = vid;
+        this._ytActive = true;
         this._ytPlayer.cueVideoById?.({ videoId: vid, startSeconds: pb.anchor_position_sec || 0 });
+      });
+
+      if (
+        !readyOk ||
+        seq !== this._applySeq ||
+        this.playbackState?.generation !== pb.generation ||
+        this.playbackState?.status !== "loading"
+      ) {
+        return;
       }
       if (typeof this.onReady === "function") {
-        setTimeout(() => this.onReady(pb.generation), 250);
+        this.onReady(pb.generation);
       }
       return;
     }
 
     if (pb.status === "paused") {
+      this._pendingForceResync = false;
       if (isNewTrack) {
         this._ytLoadedVideoId = vid;
+        this._ytActive = true;
         this._ytPlayer.cueVideoById?.({ videoId: vid, startSeconds: pb.anchor_position_sec || 0 });
       } else {
         this._ytPlayer.seekTo?.(pb.anchor_position_sec || 0, true);
         this._ytPlayer.pauseVideo?.();
       }
       this.syncStatus = "idle";
-      this._emitTelemetry(0);
+      this._emitTelemetry(0, true);
       return;
     }
 
     if (pb.status === "playing") {
-      const sameGeneration = prev && prev.generation === pb.generation && prev.status === "playing";
-      if (!isNewTrack && sameGeneration && !forceResync) return;
+      if (!this.clockSync?.isSynced()) {
+        this.syncStatus = "syncing";
+        this._emitTelemetry(0, true);
+        return;
+      }
 
-      const hwLatencyMs = this._getHwLatencySec() * 1000;
+      const resync = this._pendingForceResync || Boolean(forceResync);
+      this._pendingForceResync = false;
+      const sameGeneration = prev && prev.generation === pb.generation && prev.status === "playing";
+      if (
+        !isNewTrack &&
+        sameGeneration &&
+        this._ytScheduledGeneration === pb.generation &&
+        !resync
+      ) {
+        return;
+      }
+
+      const hwLatencyMs = this._getHwLatencySec() * 1000.0;
       const targetStartPerfMs =
         pb.anchor_server_ms - this.clockSync.offsetMs + this.offsetMs - hwLatencyMs;
       const delayMs = targetStartPerfMs - performance.now();
 
       const startAt = () => {
-        if (!this.playbackState || this.playbackState.generation !== pb.generation || this.playbackState.status !== "playing") {
+        this._ytStartTimer = null;
+        if (
+          !this.playbackState ||
+          this.playbackState.generation !== pb.generation ||
+          this.playbackState.status !== "playing" ||
+          !this.clockSync?.isSynced()
+        ) {
           return;
         }
-        const expected = Math.max(0, this.getExpectedPositionSec());
+        const expected = Math.max(0, this.getExpectedPositionSec(true));
         this._ytLastSeekPerfMs = performance.now();
+        this._scheduledGeneration = pb.generation;
+        this._ytScheduledGeneration = pb.generation;
+        this._ytActive = true;
         if (isNewTrack) {
           this._ytLoadedVideoId = vid;
           this._ytPlayer.loadVideoById?.({ videoId: vid, startSeconds: expected });
@@ -884,12 +1393,13 @@ export class SyncAudioEngine {
         }
         this._applyYtVolume();
         this.syncStatus = "locked";
-        this._emitTelemetry(0);
+        this._emitTelemetry(0, true);
       };
 
-      if (delayMs > 40 && delayMs < 5000) {
+      if (delayMs > 40) {
         if (isNewTrack) {
           this._ytLoadedVideoId = vid;
+          this._ytActive = true;
           this._ytPlayer.cueVideoById?.({ videoId: vid, startSeconds: pb.anchor_position_sec || 0 });
         }
         this._ytStartTimer = setTimeout(startAt, delayMs);
@@ -899,67 +1409,193 @@ export class SyncAudioEngine {
     }
   }
 
-  getExpectedPositionSec() {
+  getExpectedPositionSec(applyOffsets = true) {
     const pb = this.playbackState;
     if (!pb || !pb.track) return 0;
-    if (pb.status !== "playing") return Math.max(0, pb.anchor_position_sec || 0);
-    const serverNow = this.clockSync.getServerTimeMs();
-    if (serverNow < pb.anchor_server_ms) return Math.max(0, pb.anchor_position_sec || 0);
+    if (pb.status !== "playing" || !this.clockSync?.isSynced()) {
+      return Math.max(0, pb.anchor_position_sec || 0);
+    }
+    const rawServerNow = this.clockSync.getServerTimeMs();
+    const effectiveServerNow = applyOffsets
+      ? rawServerNow - this.offsetMs + this._getHwLatencySec() * 1000.0
+      : rawServerNow;
+    if (effectiveServerNow < pb.anchor_server_ms) {
+      return Math.max(0, pb.anchor_position_sec || 0);
+    }
     return Math.max(
       0,
-      pb.anchor_position_sec + ((serverNow - pb.anchor_server_ms) / 1000.0) * (pb.playback_rate || 1.0)
+      (pb.anchor_position_sec || 0) +
+        ((effectiveServerNow - pb.anchor_server_ms) / 1000.0) * (pb.playback_rate || 1.0)
     );
+  }
+
+  _getRateAndBufferPosAt(ctxTime) {
+    if (ctxTime <= this._rateStartCtxTime) {
+      return { rate: this._prevRate, pos: this._integratedBufferPos };
+    }
+    const dt = ctxTime - this._rateStartCtxTime;
+    if (this._rateTau > 0) {
+      const expTerm = Math.exp(-dt / this._rateTau);
+      const rate = this._activeRate + (this._prevRate - this._activeRate) * expTerm;
+      const pos =
+        this._integratedBufferPos +
+        this._activeRate * dt +
+        (this._prevRate - this._activeRate) * this._rateTau * (1 - expTerm);
+      return { rate, pos };
+    }
+    return {
+      rate: this._activeRate,
+      pos: this._integratedBufferPos + dt * this._activeRate,
+    };
   }
 
   _getActualBufferPositionSec() {
     if (!this.audioCtx || !this._activeSource) return 0;
-    const nowCtx = this.audioCtx.currentTime;
-    if (nowCtx < this._lastRateCtxTime) return this._integratedBufferPos;
-    return this._integratedBufferPos + (nowCtx - this._lastRateCtxTime) * this._activeRate;
+    return this._getRateAndBufferPosAt(this.audioCtx.currentTime).pos;
+  }
+
+  _setPlaybackRateSmooth(targetRate, nowCtx, tau = 0.06) {
+    if (!this._activeSource) return;
+    const { rate: curRate, pos: curPos } = this._getRateAndBufferPosAt(nowCtx);
+    const param = this._activeSource.playbackRate;
+    param.cancelScheduledValues?.(nowCtx);
+    param.setValueAtTime?.(curRate, nowCtx);
+    param.setTargetAtTime?.(targetRate, nowCtx, tau);
+    this._integratedBufferPos = curPos;
+    this._rateStartCtxTime = nowCtx;
+    this._prevRate = curRate;
+    this._activeRate = targetRate;
+    this._rateTau = tau;
   }
 
   _runDriftCheck() {
     const pb = this.playbackState;
-    if (!this.unlocked || !this.audioCtx || !pb || pb.status !== "playing" || !pb.audio_ready) {
+    if (
+      !this.unlocked ||
+      !this.audioCtx ||
+      !pb ||
+      pb.status !== "playing" ||
+      !pb.audio_ready ||
+      !this.clockSync?.isSynced()
+    ) {
       return;
     }
 
-    const anchor = this._getCtxPerfAnchor();
-    const nowCtx = this.audioCtx.currentTime;
-    const outputPerfMsAtNowCtx = anchor.perfMs + (nowCtx - anchor.ctxTime) * 1000.0;
-    const effectiveServerNow = outputPerfMsAtNowCtx + this.clockSync.offsetMs - this.offsetMs;
+    if (this.audioCtx.state === "suspended") {
+      this.audioCtx.resume?.().catch(() => {});
+    }
 
-    if (effectiveServerNow < pb.anchor_server_ms) return;
-
+    const hwLatencySec = this._getHwLatencySec();
+    const effectiveServerNow =
+      this.clockSync.getServerTimeMs() - this.offsetMs + hwLatencySec * 1000.0;
     const baseRate = pb.playback_rate || 1.0;
-    const expectedPos =
-      pb.anchor_position_sec + ((effectiveServerNow - pb.anchor_server_ms) / 1000.0) * baseRate;
 
     if (pb.use_yt_iframe && this._ytReady && this._ytPlayer) {
+      if (effectiveServerNow < pb.anchor_server_ms) return;
+      if (this._ytStartTimer !== null) return;
+
+      const expectedPos =
+        (pb.anchor_position_sec || 0) +
+        ((effectiveServerNow - pb.anchor_server_ms) / 1000.0) * baseRate;
+
       const state = this._ytPlayer.getPlayerState?.();
       if (state === 2 || state === 5) {
         this._ytPlayer.playVideo?.();
       }
       if (state !== 1) return;
-      if (performance.now() - this._ytLastSeekPerfMs < 6000) {
-        this.syncStatus = "locked";
-        this._emitTelemetry(this.lastDriftMs);
-        return;
-      }
+
+      const nowPerf = performance.now();
       const actual = Number(this._ytPlayer.getCurrentTime?.() || 0);
       const driftMs = (expectedPos - actual) * 1000.0;
       this.lastDriftMs = driftMs;
+
+      if (this._ytPendingSeek && nowPerf - this._ytPendingSeek.issuedPerfMs > 400) {
+        const pending = this._ytPendingSeek;
+        this._ytPendingSeek = null;
+        const observedLeadSec = Math.max(
+          0.02,
+          Math.min(0.35, pending.prevLead + driftMs / 1000.0)
+        );
+        this._ytSeekLeadSec = 0.7 * this._ytSeekLeadSec + 0.3 * observedLeadSec;
+      }
+
+      if (nowPerf - this._ytLastSeekPerfMs < 2500) {
+        this.syncStatus = Math.abs(driftMs) <= 80 ? "locked" : "syncing";
+        this._emitTelemetry(driftMs);
+        return;
+      }
+
       const absDrift = Math.abs(driftMs);
+      let availRates = [1];
       try {
-        if (this._ytPlayer.getPlaybackRate?.() !== 1) this._ytPlayer.setPlaybackRate?.(1);
+        const r = this._ytPlayer.getAvailablePlaybackRates?.();
+        if (Array.isArray(r) && r.length > 0) availRates = r;
       } catch {
         // Ignore
       }
-      if (absDrift <= 420) {
+
+      if (absDrift <= 80) {
+        try {
+          if (this._ytPlayer.getPlaybackRate?.() !== 1) this._ytPlayer.setPlaybackRate?.(1);
+        } catch {
+          // Ignore
+        }
         this.syncStatus = "locked";
+      } else if (absDrift <= 260) {
+        const fineCandidates = availRates.filter((r) =>
+          driftMs > 0 ? r > 1 && r <= 1.12 : r < 1 && r >= 0.88
+        );
+        if (fineCandidates.length > 0) {
+          const desired = 1 + driftMs / 2500.0;
+          let chosenRate = fineCandidates[0];
+          let bestDiff = Math.abs(chosenRate - desired);
+          for (const c of fineCandidates) {
+            const d = Math.abs(c - desired);
+            if (d < bestDiff) {
+              bestDiff = d;
+              chosenRate = c;
+            }
+          }
+          try {
+            if (this._ytPlayer.getPlaybackRate?.() !== chosenRate) {
+              this._ytPlayer.setPlaybackRate?.(chosenRate);
+            }
+          } catch {
+            // Ignore
+          }
+          this.syncStatus = "syncing";
+        } else {
+          try {
+            if (this._ytPlayer.getPlaybackRate?.() !== 1) this._ytPlayer.setPlaybackRate?.(1);
+          } catch {
+            // Ignore
+          }
+          if (absDrift > 120) {
+            const targetPos = Math.max(0, expectedPos + this._ytSeekLeadSec);
+            this._ytLastSeekPerfMs = nowPerf;
+            this._ytPendingSeek = {
+              prevLead: this._ytSeekLeadSec,
+              targetPos,
+              issuedPerfMs: nowPerf,
+            };
+            this._ytPlayer.seekTo?.(targetPos, true);
+          }
+          this.syncStatus = "syncing";
+        }
       } else {
-        this._ytLastSeekPerfMs = performance.now();
-        this._ytPlayer.seekTo?.(Math.max(0, expectedPos + 0.08), true);
+        try {
+          if (this._ytPlayer.getPlaybackRate?.() !== 1) this._ytPlayer.setPlaybackRate?.(1);
+        } catch {
+          // Ignore
+        }
+        const targetPos = Math.max(0, expectedPos + this._ytSeekLeadSec);
+        this._ytLastSeekPerfMs = nowPerf;
+        this._ytPendingSeek = {
+          prevLead: this._ytSeekLeadSec,
+          targetPos,
+          issuedPerfMs: nowPerf,
+        };
+        this._ytPlayer.seekTo?.(targetPos, true);
         this.syncStatus = "syncing";
       }
       this._emitTelemetry(driftMs);
@@ -967,18 +1603,30 @@ export class SyncAudioEngine {
     }
 
     if (pb.use_streaming && this._audioEl) {
-      if (this._audioEl.paused) this._audioEl.play().catch(() => {});
+      if (effectiveServerNow < pb.anchor_server_ms) return;
+      if (this._streamStartTimer !== null) return;
+
+      const expectedPos =
+        (pb.anchor_position_sec || 0) +
+        ((effectiveServerNow - pb.anchor_server_ms) / 1000.0) * baseRate;
+
+      if (this._audioEl.paused) this._audioEl.play?.().catch(() => {});
       const driftMs = (expectedPos - this._audioEl.currentTime) * 1000.0;
       this.lastDriftMs = driftMs;
       const absDrift = Math.abs(driftMs);
-      if (absDrift < 40) {
+      if (absDrift < 10) {
         this._audioEl.playbackRate = baseRate;
         this.syncStatus = "locked";
-      } else if (absDrift <= 300) {
-        this._audioEl.playbackRate = baseRate + Math.max(-0.006, Math.min(0.006, driftMs / 8000.0));
-        this.syncStatus = "syncing";
+      } else if (absDrift <= 250) {
+        const correction = Math.max(-0.015, Math.min(0.015, driftMs / 2500.0));
+        this._audioEl.playbackRate = baseRate + correction;
+        this.syncStatus = absDrift < 15 ? "locked" : "syncing";
       } else {
-        this._audioEl.currentTime = Math.max(0, expectedPos);
+        const nowPerf = performance.now();
+        if (nowPerf - this._streamLastSeekPerfMs >= 1500) {
+          this._streamLastSeekPerfMs = nowPerf;
+          this._audioEl.currentTime = Math.max(0, expectedPos);
+        }
         this._audioEl.playbackRate = baseRate;
         this.syncStatus = "syncing";
       }
@@ -987,44 +1635,56 @@ export class SyncAudioEngine {
     }
 
     if (!this._activeSource || !this.currentBuffer) return;
+
+    const nowCtx = this.audioCtx.currentTime;
+    if (nowCtx < this._rateStartCtxTime) return;
+
+    const outputPerfMs = this._ctxTimeToOutputPerfMs(nowCtx);
+    const decodedServerNow = outputPerfMs + this.clockSync.offsetMs - this.offsetMs;
+    if (decodedServerNow < pb.anchor_server_ms) return;
+
+    const expectedPos =
+      (pb.anchor_position_sec || 0) +
+      ((decodedServerNow - pb.anchor_server_ms) / 1000.0) * baseRate;
     if (expectedPos >= this.currentBuffer.duration) return;
 
-    const actualPos = this._getActualBufferPositionSec();
+    const { rate: curRate, pos: actualPos } = this._getRateAndBufferPosAt(nowCtx);
     const driftMs = (expectedPos - actualPos) * 1000.0;
     this.lastDriftMs = driftMs;
     const absDrift = Math.abs(driftMs);
 
-    if (absDrift < 4) {
-      if (this._activeRate !== baseRate) {
-        this._integratedBufferPos = actualPos;
-        this._lastRateCtxTime = nowCtx;
-        this._activeRate = baseRate;
-        this._activeSource.playbackRate.setTargetAtTime(baseRate, nowCtx, 0.06);
+    if (absDrift <= 4) {
+      if (Math.abs(curRate - baseRate) > 1e-5 || this._activeRate !== baseRate) {
+        this._setPlaybackRateSmooth(baseRate, nowCtx, 0.06);
       }
       this.syncStatus = "locked";
-    } else if (absDrift <= 140) {
-      const nextRate = baseRate + Math.max(-0.004, Math.min(0.004, driftMs / 4000.0));
-      this._integratedBufferPos = actualPos;
-      this._lastRateCtxTime = nowCtx;
-      this._activeRate = nextRate;
-      this._activeSource.playbackRate.setTargetAtTime(nextRate, nowCtx, 0.06);
-      this.syncStatus = "syncing";
+    } else if (absDrift <= 220) {
+      const correction = Math.max(-0.015, Math.min(0.015, driftMs / 2500.0));
+      this._setPlaybackRateSmooth(baseRate + correction, nowCtx, 0.06);
+      this.syncStatus = absDrift <= 12 ? "locked" : "syncing";
     } else {
-      this._reschedulePlaying(true);
       this.syncStatus = "syncing";
+      this._reschedulePlaying(true);
+      return;
     }
 
     this._emitTelemetry(driftMs);
   }
 
-  _emitTelemetry(driftMs) {
-    if (typeof this.onTelemetry === "function") {
-      this.onTelemetry({
-        rtt_ms: this.clockSync.getRttMs(),
-        drift_ms: driftMs,
-        sync_status: this.syncStatus,
-      });
+  _emitTelemetry(driftMs, force = false) {
+    if (typeof this.onTelemetry !== "function") return;
+    const now = performance.now();
+    const statusChanged = this.syncStatus !== this._lastTelemetryStatus;
+    if (!force && !statusChanged && now - this._lastTelemetryPerfMs < 2000) {
+      return;
     }
+    this._lastTelemetryPerfMs = now;
+    this._lastTelemetryStatus = this.syncStatus;
+    this.onTelemetry({
+      rtt_ms: this.clockSync?.getRttMs?.() || 0,
+      drift_ms: driftMs,
+      sync_status: this.syncStatus,
+    });
   }
 
   // ------------------------------------------------------------------
@@ -1034,45 +1694,68 @@ export class SyncAudioEngine {
   setCalibrationState(cal) {
     this.calibrationState = cal
       ? { ...cal }
-      : { active: false, anchor_server_ms: 0, interval_ms: 1000 };
+      : { active: false, anchor_server_ms: 0, interval_ms: 1000, target_speaker_id: null };
     this._calNextIndex = -1;
+    if (this.unlocked && this.calibrationState.active) {
+      this._startLoops();
+    }
   }
 
   _scheduleCalibrationClicks() {
-    if (!this.unlocked || !this.audioCtx || !this.calibrationState.active) return;
+    if (
+      !this.unlocked ||
+      !this.audioCtx ||
+      !this.calibrationState.active ||
+      !this.clockSync?.isSynced()
+    ) {
+      return;
+    }
 
-    const { anchor_server_ms: anchorServerMs, interval_ms: intervalMs } = this.calibrationState;
+    const {
+      anchor_server_ms: anchorServerMs,
+      interval_ms: intervalMs,
+      target_speaker_id: targetSpeakerId,
+    } = this.calibrationState;
+
+    if (targetSpeakerId && this.speakerId && targetSpeakerId !== this.speakerId) {
+      return;
+    }
     if (!intervalMs || intervalMs <= 0) return;
 
     const ctx = this.audioCtx;
-    const anchor = this._getCtxPerfAnchor();
-    const serverNow = this.clockSync.getServerTimeMs();
     const lookaheadMs = 200;
-
+    const nowOutputPerfMs = this._ctxTimeToOutputPerfMs(ctx.currentTime);
+    const effectiveServerNow = nowOutputPerfMs + this.clockSync.offsetMs - this.offsetMs;
     const effectiveAnchorPerfMs = anchorServerMs - this.clockSync.offsetMs + this.offsetMs;
-    const nowPerf = performance.now();
 
     if (this._calNextIndex < 0) {
-      const elapsed = serverNow - anchorServerMs;
+      const elapsed = effectiveServerNow - anchorServerMs;
       this._calNextIndex = Math.max(0, Math.ceil(elapsed / intervalMs));
     }
 
     while (true) {
       const clickPerfMs = effectiveAnchorPerfMs + this._calNextIndex * intervalMs;
-      if (clickPerfMs > nowPerf + lookaheadMs) break;
+      if (clickPerfMs > nowOutputPerfMs + lookaheadMs) break;
 
-      const whenCtx = anchor.ctxTime + (clickPerfMs - anchor.perfMs) / 1000.0;
-      if (whenCtx - ctx.currentTime >= -0.02) {
-        this._fireClickAt(Math.max(ctx.currentTime + 0.005, whenCtx), this._calNextIndex % 4 === 0);
+      if (clickPerfMs < nowOutputPerfMs - 20) {
+        const behind = Math.floor((nowOutputPerfMs - 20 - clickPerfMs) / intervalMs);
+        this._calNextIndex += Math.max(1, behind);
+        continue;
+      }
+
+      const whenCtx = this._outputPerfMsToCtxTime(clickPerfMs);
+      const delaySec = whenCtx - ctx.currentTime;
+      if (delaySec >= -0.02) {
+        this._fireClickAt(
+          Math.max(ctx.currentTime + 0.005, whenCtx),
+          this._calNextIndex % 4 === 0
+        );
       }
       this._calNextIndex += 1;
     }
   }
 
   _fireClickAt(whenCtx, accent = false) {
-    if (this.calibrator) {
-      this.calibrator.emitChirpAt(whenCtx, this.outputGain);
-    }
     const ctx = this.audioCtx;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
@@ -1080,7 +1763,7 @@ export class SyncAudioEngine {
     osc.frequency.setValueAtTime(accent ? 1600 : 1200, whenCtx);
 
     gain.gain.setValueAtTime(0.0001, whenCtx);
-    gain.gain.exponentialRampToValueAtTime(accent ? 0.35 : 0.22, whenCtx + 0.002);
+    gain.gain.exponentialRampToValueAtTime(accent ? 0.65 : 0.45, whenCtx + 0.002);
     gain.gain.exponentialRampToValueAtTime(0.0001, whenCtx + 0.022);
 
     osc.connect(gain);
@@ -1090,18 +1773,44 @@ export class SyncAudioEngine {
   }
 
   emitTimedChirp(startServerMs) {
-    if (!this.unlocked || !this.audioCtx || !this.calibrator) return;
-    const anchor = this._getCtxPerfAnchor();
+    if (!this.unlocked || !this.audioCtx || !this.calibrator || !this.clockSync?.isSynced()) {
+      return;
+    }
     const targetPerfMs = startServerMs - this.clockSync.offsetMs + this.offsetMs;
-    const whenCtx = anchor.ctxTime + (targetPerfMs - anchor.perfMs) / 1000.0;
-    this.calibrator.emitChirpAt(Math.max(this.audioCtx.currentTime + 0.01, whenCtx), this.analyser);
+    const whenCtx = Math.max(
+      this.audioCtx.currentTime + 0.01,
+      this._outputPerfMsToCtxTime(targetPerfMs)
+    );
+    this.calibrator.emitChirpAt(whenCtx, this.analyser);
   }
 
   async runMicAutoCalibrate(onProgress = null) {
     if (!this.unlocked || !this.calibrator) {
       throw new Error("Enable speaker audio first.");
     }
-    return await this.calibrator.measureOffsetFromPulse(this.calibrationState, 3500, onProgress);
+    return await this.calibrator.measureOffsetFromPulse(this.calibrationState, 10500, onProgress);
+  }
+
+  async runDifferentialMicCalibrate({
+    switchTargetFn,
+    durationPerPassMs = 4500,
+    onPhaseChange = null,
+    onProgress = null,
+  } = {}) {
+    if (!this.unlocked || !this.calibrator) {
+      throw new Error("Enable speaker audio first.");
+    }
+    if (typeof this.calibrator.measureDifferentialOffset !== "function") {
+      throw new Error("Differential calibration is not available.");
+    }
+    return await this.calibrator.measureDifferentialOffset({
+      getCalibrationState: () => this.calibrationState,
+      durationPerPassMs,
+      onPhaseChange,
+      onProgress,
+      switchTargetFn,
+      baseOffsetMs: this.offsetMs,
+    });
   }
 
   playIdentifyChime() {

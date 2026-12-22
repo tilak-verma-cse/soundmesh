@@ -451,6 +451,57 @@ let isSeeking = false;
 let lastRenderedSpeakerSignature = "";
 let deferredInstallPrompt = null;
 let lastLyricsVideoId = "";
+const shownSyncNotices = new Map();
+const calibrationWaiters = new Set();
+let calibrationUnmuteOverride = false;
+
+function waitForCalibrationTarget(targetSpeakerId, timeoutMs = 2500) {
+  const currentCal = roomState?.calibration;
+  if (
+    currentCal?.active &&
+    (targetSpeakerId == null
+      ? currentCal.target_speaker_id == null
+      : currentCal.target_speaker_id === targetSpeakerId)
+  ) {
+    return Promise.resolve(currentCal);
+  }
+  return new Promise((resolve, reject) => {
+    const entry = {
+      targetSpeakerId,
+      resolve,
+      reject,
+      timer: null,
+    };
+    entry.timer = setTimeout(() => {
+      calibrationWaiters.delete(entry);
+      reject(new Error("Timed out waiting for room calibration target confirmation."));
+    }, timeoutMs);
+    calibrationWaiters.add(entry);
+  });
+}
+
+function notifyCalibrationWaiters(cal) {
+  if (!cal?.active || calibrationWaiters.size === 0) return;
+  for (const entry of [...calibrationWaiters]) {
+    const matched =
+      entry.targetSpeakerId == null
+        ? cal.target_speaker_id == null
+        : cal.target_speaker_id === entry.targetSpeakerId;
+    if (matched) {
+      clearTimeout(entry.timer);
+      calibrationWaiters.delete(entry);
+      entry.resolve(cal);
+    }
+  }
+}
+
+function clearCalibrationWaiters(reason = "Calibration cancelled.") {
+  for (const entry of [...calibrationWaiters]) {
+    clearTimeout(entry.timer);
+    calibrationWaiters.delete(entry);
+    entry.reject(new Error(reason));
+  }
+}
 
 // ------------------------------------------------------------------
 // Dropdown / Popover Choreography & Page Navigation
@@ -639,6 +690,9 @@ const clockSync = new ClockSync(
   (info) => {
     headerRttText.textContent = `${Math.round(info.rttMs)} ms`;
     localRttStat.textContent = `${Math.round(info.rttMs)} ms`;
+    if (typeof clockSync?.addSyncListener !== "function") {
+      audioEngine.onClockSyncUpdate?.(info);
+    }
   }
 );
 
@@ -653,8 +707,12 @@ function flashSpeakerCard(targetId) {
 }
 
 const audioEngine = new SyncAudioEngine(clockSync, {
-  onReady: (generation) => {
-    wsClient?.send({ type: "track_ready", generation });
+  onReady: (generation, durationSec = 0) => {
+    wsClient?.send({
+      type: "track_ready",
+      generation,
+      ...(durationSec > 0 ? { duration_sec: durationSec } : {}),
+    });
   },
   onTelemetry: (tel) => {
     updateLocalTelemetryUI(tel);
@@ -672,6 +730,7 @@ const audioEngine = new SyncAudioEngine(clockSync, {
   },
 });
 
+audioEngine.setSpeakerId(mySpeakerId);
 audioEngine.setRole(savedRole);
 audioEngine.setOffsetMs(savedOffsetMs);
 
@@ -1071,7 +1130,10 @@ function enterRoom(roomCode, joinTicket = "", pushHistory = true) {
   activeRoomCode = cleanCode;
   activeRoomJoinTicket = joinTicket;
   mySpeakerId = clientId;
+  audioEngine.setSpeakerId(mySpeakerId);
   roomState = null;
+  shownSyncNotices.clear();
+  clearCalibrationWaiters();
   lastRenderedSpeakerSignature = "";
 
   if (pushHistory && location.pathname !== `/room/${cleanCode}`) {
@@ -1112,9 +1174,13 @@ function navigateToLobby(pushHistory = true) {
     wsClient.send({ type: "leave_room" });
   }
   wsClient.close();
+  audioEngine.stopAll();
+  clockSync.reset();
   activeRoomCode = null;
   activeRoomJoinTicket = "";
   roomState = null;
+  shownSyncNotices.clear();
+  clearCalibrationWaiters();
   connectionBanner.classList.add("hidden");
   document.body.classList.remove("in-room", "is-playing");
   closeAllPopovers();
@@ -1172,7 +1238,6 @@ controllerOnlyBtn.addEventListener("click", () => completeUnlock(true));
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && activeRoomCode) {
-    clockSync.triggerQuickResync();
     audioEngine.reacquireWakeLockIfNeeded();
   }
 });
@@ -1201,6 +1266,7 @@ function handleServerMessage(msg) {
   switch (msg.type) {
     case "welcome":
       if (msg.speaker_id) mySpeakerId = msg.speaker_id;
+      audioEngine.setSpeakerId(mySpeakerId);
       myIsLeader = Boolean(msg.is_leader);
       myIsOwner = Boolean(msg.is_owner);
       applyFullRoomState(msg.state);
@@ -1242,6 +1308,23 @@ function handleServerMessage(msg) {
     case "track_skipped":
       showToast(`Skipped "${msg.title}": stream unavailable`);
       break;
+    case "sync_notice": {
+      const message = String(msg.message || "").trim();
+      if (!message) break;
+      const code = msg.code || "notice";
+      const videoId = msg.video_id || "";
+      const now = Date.now();
+      const codeKey = `${activeRoomCode || ""}:code:${code}`;
+      const videoKey = videoId ? `${activeRoomCode || ""}:vid:${code}:${videoId}` : "";
+      const lastCodeAt = shownSyncNotices.get(codeKey) || 0;
+      const lastVideoAt = videoKey ? shownSyncNotices.get(videoKey) || 0 : 0;
+      if ((!lastCodeAt || now - lastCodeAt > 45000) && (!videoKey || !lastVideoAt)) {
+        shownSyncNotices.set(codeKey, now);
+        if (videoKey) shownSyncNotices.set(videoKey, now);
+        showToast(message);
+      }
+      break;
+    }
     case "leader_changed":
       showToast(
         msg.reason === "auto_handoff"
@@ -1291,6 +1374,7 @@ function applyFullRoomState(state) {
     masterMuted: state.master_muted,
   });
   audioEngine.setCalibrationState(state.calibration);
+  notifyCalibrationWaiters(state.calibration);
   audioEngine.applyPlaybackState(state.playback, false);
   scheduleGaplessPrefetch();
 
@@ -1317,7 +1401,8 @@ function syncSelfFromRoom() {
     spatial_enabled: me.spatial_enabled,
   });
   audioEngine.setEq({ eq_preset: me.eq_preset, eq_bands: me.eq_bands });
-  audioEngine.setVolumes({ speakerVolume: me.volume, speakerMuted: me.muted });
+  const effectiveMuted = calibrationUnmuteOverride ? false : me.muted;
+  audioEngine.setVolumes({ speakerVolume: me.volume, speakerMuted: effectiveMuted });
   if (Math.abs(audioEngine.offsetMs - me.offset_ms) > 0.05) {
     audioEngine.setOffsetMs(me.offset_ms);
     localStorage.setItem("soundmesh_offset_ms", String(me.offset_ms));
@@ -1547,6 +1632,7 @@ function formatSyncStatus(status) {
   switch (status) {
     case "locked": return "Locked";
     case "syncing": return "Aligning";
+    case "loading":
     case "buffering": return "Buffering";
     case "idle": return "Armed";
     default: return "Standby";
@@ -1557,8 +1643,9 @@ function updateLocalTelemetryUI(tel) {
   localRttStat.textContent = `${Math.round(tel.rtt_ms || 0)} ms`;
   const d = tel.drift_ms || 0;
   localDriftStat.textContent = `${d >= 0 ? "+" : ""}${d.toFixed(1)} ms`;
-  localSyncBadge.className = `sync-badge ${tel.sync_status || "idle"}`;
-  localSyncBadge.textContent = formatSyncStatus(tel.sync_status);
+  const status = tel.sync_status || "idle";
+  localSyncBadge.className = `sync-badge ${status}`;
+  localSyncBadge.textContent = formatSyncStatus(status);
 }
 
 function renderSpeakersUI() {
@@ -1869,54 +1956,146 @@ eqBandsContainer.addEventListener("change", () => {
 // 1-Tap Automated Acoustic Sonar Calibration
 micAutoCalBtn.addEventListener("click", async () => {
   if (!audioEngine.unlocked) completeUnlock(false);
+  if (audioEngine.masterMuted) {
+    acousticResultText.textContent = "Unmute room master volume before running Mic Sync.";
+    return;
+  }
+
   micAutoCalBtn.disabled = true;
   sonarCard?.classList.add("sonar-listening");
 
-  const wasCalActive = Boolean(roomState?.calibration?.active);
-  const startedPulseAutomatically = !wasCalActive && canControlRoom();
-  const otherUnlockedSpeakers = (roomState?.speakers || []).filter(
-    (s) => s.id !== mySpeakerId && s.audio_unlocked && !s.muted
-  ).length;
-  const prevMuted = audioEngine.speakerMuted;
+  const speakers = roomState?.speakers || [];
+  const otherUnlockedSpeakers = speakers.filter(
+    (s) => s.id !== mySpeakerId && s.audio_unlocked
+  );
+  const prevSpeakerMuted = audioEngine.speakerMuted;
+  let startedCalibration = false;
 
-  try {
-    if (!wasCalActive) {
-      if (canControlRoom()) {
-        acousticResultText.textContent = "Starting room reference pulse…";
-        wsClient.send({ type: "set_calibration", active: true });
-        await sleep(850);
-      } else {
-        throw new Error("Ask the DJ to enable Sync Pulse in Room Tools first.");
-      }
-    }
-
-    if (otherUnlockedSpeakers > 0 && !prevMuted) {
-      audioEngine.setVolumes({ speakerMuted: true });
-    }
-
-    acousticResultText.textContent = "Listening via microphone… 4s remaining";
-    const res = await audioEngine.runMicAutoCalibrate((secLeft) => {
-      acousticResultText.textContent = `Listening via microphone… ${secLeft}s remaining`;
-    });
-
-    audioEngine.setOffsetMs(res.suggestedOffsetMs);
-    localStorage.setItem("soundmesh_offset_ms", String(res.suggestedOffsetMs));
-    localOffsetStat.textContent = `${res.suggestedOffsetMs} ms`;
-    acousticResultText.textContent = `Locked: ${res.measuredLagMs}ms lag (~${res.distanceMeters}m) → applied ${res.suggestedOffsetMs}ms trim`;
-
+  const applyAndPersistOffset = (offsetMs, summaryText) => {
+    audioEngine.setOffsetMs(offsetMs);
+    localStorage.setItem("soundmesh_offset_ms", String(offsetMs));
+    localOffsetStat.textContent = `${offsetMs} ms`;
+    acousticResultText.textContent = summaryText;
     wsClient.send({
       type: "update_speaker",
       target_id: mySpeakerId,
-      fields: { offset_ms: res.suggestedOffsetMs },
+      fields: { offset_ms: offsetMs },
     });
-    saveCloudPreset({ offset_ms: res.suggestedOffsetMs });
-  } catch (err) {
-    acousticResultText.textContent = err.message;
-  } finally {
-    if (otherUnlockedSpeakers > 0 && !prevMuted) {
-      audioEngine.setVolumes({ speakerMuted: false });
+    saveCloudPreset({ offset_ms: offsetMs });
+  };
+
+  try {
+    if (otherUnlockedSpeakers.length >= 1) {
+      if (canControlRoom()) {
+        const leaderId = roomState?.leader_speaker_id;
+        const unmutedOthers = otherUnlockedSpeakers.filter((s) => !s.muted);
+        const refSpeaker =
+          unmutedOthers.find((s) => s.id === leaderId) ||
+          unmutedOthers[0] ||
+          otherUnlockedSpeakers.find((s) => s.id === leaderId) ||
+          otherUnlockedSpeakers[0];
+
+        startedCalibration = true;
+        const res = await audioEngine.runDifferentialMicCalibrate({
+          durationPerPassMs: 4500,
+          onPhaseChange: (phase) => {
+            acousticResultText.textContent =
+              phase === "ref"
+                ? `Pass 1/2: Isolating reference speaker (${refSpeaker.name})…`
+                : "Pass 2/2: Isolating this speaker…";
+          },
+          onProgress: (secLeft, phase) => {
+            const label =
+              phase === "ref" ? `Pass 1/2 (${refSpeaker.name})` : "Pass 2/2 (You)";
+            acousticResultText.textContent = `${label}: Listening… ${secLeft}s remaining`;
+          },
+          switchTargetFn: async (phase) => {
+            const targetId = phase === "ref" ? refSpeaker.id : mySpeakerId;
+            if (phase === "target") {
+              calibrationUnmuteOverride = true;
+              if (audioEngine.speakerMuted) {
+                audioEngine.setVolumes({ speakerMuted: false });
+              }
+            }
+            wsClient.send({
+              type: "set_calibration",
+              active: true,
+              target_speaker_id: targetId,
+            });
+            const confirmedCal = await waitForCalibrationTarget(targetId, 2500);
+            await sleep(600);
+            return confirmedCal;
+          },
+        });
+
+        applyAndPersistOffset(
+          res.suggestedOffsetMs,
+          `Differential lock (${res.confidence}): Δ ${res.deltaLagMs}ms (~${res.distanceMeters}m) → applied ${res.suggestedOffsetMs}ms trim`
+        );
+      } else {
+        const cal = roomState?.calibration;
+        if (!cal?.active || cal.target_speaker_id !== mySpeakerId) {
+          throw new Error(
+            "Ask the DJ to run Mic Sync or enable 'Open DJ controls to all' so speakers can be isolated one at a time."
+          );
+        }
+        calibrationUnmuteOverride = true;
+        if (audioEngine.speakerMuted) {
+          audioEngine.setVolumes({ speakerMuted: false });
+        }
+        acousticResultText.textContent = "Listening to isolated speaker pulse…";
+        const res = await audioEngine.runMicAutoCalibrate((secLeft) => {
+          acousticResultText.textContent = `Listening via microphone… ${secLeft}s remaining`;
+        });
+        applyAndPersistOffset(
+          res.suggestedOffsetMs,
+          `Locked: ${res.measuredLagMs}ms lag (~${res.distanceMeters}m) → applied ${res.suggestedOffsetMs}ms trim`
+        );
+      }
+    } else {
+      const wasCalActive = Boolean(roomState?.calibration?.active);
+      if (!wasCalActive) {
+        if (canControlRoom()) {
+          startedCalibration = true;
+          acousticResultText.textContent = "Starting speaker calibration pulse…";
+          calibrationUnmuteOverride = true;
+          if (audioEngine.speakerMuted) {
+            audioEngine.setVolumes({ speakerMuted: false });
+          }
+          wsClient.send({
+            type: "set_calibration",
+            active: true,
+            target_speaker_id: mySpeakerId,
+          });
+          await waitForCalibrationTarget(mySpeakerId, 2500);
+          await sleep(600);
+        } else {
+          throw new Error("Ask the DJ to enable Sync Pulse in Room Tools first.");
+        }
+      }
+      calibrationUnmuteOverride = true;
+      if (audioEngine.speakerMuted) {
+        audioEngine.setVolumes({ speakerMuted: false });
+      }
+      acousticResultText.textContent = "Listening via microphone…";
+      const res = await audioEngine.runMicAutoCalibrate((secLeft) => {
+        acousticResultText.textContent = `Listening via microphone… ${secLeft}s remaining`;
+      });
+      applyAndPersistOffset(
+        res.suggestedOffsetMs,
+        `Single-speaker trim: ${res.measuredLagMs}ms lag (${res.inputLatencyMs}ms driver) → ${res.suggestedOffsetMs}ms (connect a 2nd speaker for full mic-latency cancellation)`
+      );
     }
-    if (startedPulseAutomatically) {
+  } catch (err) {
+    acousticResultText.textContent = err?.message || String(err);
+  } finally {
+    calibrationUnmuteOverride = false;
+    const serverMe = (roomState?.speakers || []).find((s) => s.id === mySpeakerId);
+    const restoreMuted = serverMe ? Boolean(serverMe.muted) : prevSpeakerMuted;
+    if (audioEngine.speakerMuted !== restoreMuted) {
+      audioEngine.setVolumes({ speakerMuted: restoreMuted });
+    }
+    if (startedCalibration && activeRoomCode) {
       wsClient.send({ type: "set_calibration", active: false });
     }
     sonarCard?.classList.remove("sonar-listening");
@@ -2611,8 +2790,13 @@ const vizCtx = visualizerCanvas.getContext("2d");
 const haloCtx = haloCanvas ? haloCanvas.getContext("2d") : null;
 
 function animationLoop() {
+  if (!activeRoomCode || document.hidden) {
+    requestAnimationFrame(animationLoop);
+    return;
+  }
+
   const pb = roomState?.playback;
-  if (pb && !isSeeking && activeRoomCode) {
+  if (pb && !isSeeking) {
     const pos = audioEngine.getExpectedPositionSec();
     const dur = pb.audio_duration_sec || pb.track?.duration_sec || 0;
     const clampedPos = dur > 0 ? Math.min(dur, pos) : pos;
@@ -2620,7 +2804,7 @@ function animationLoop() {
     seekSlider.value = String(clampedPos);
   }
 
-  if (activeRoomCode) {
+  {
     const bass = audioEngine.getBassEnergy();
     document.documentElement.style.setProperty("--bass", bass.toFixed(3));
 

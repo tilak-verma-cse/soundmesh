@@ -7,27 +7,48 @@ export class ClockSync {
   constructor(sendPingFn, onSyncUpdateFn = null) {
     this.sendPingFn = sendPingFn;
     this.onSyncUpdateFn = onSyncUpdateFn;
+    this._listeners = new Set();
 
     this.samples = [];
     this.maxSamples = 24;
+    this.maxSampleAgeMs = 45000;
     this.offsetMs = 0;
     this.rttMs = 0;
     this.jitterMs = 0;
     this.synced = false;
 
     this._seq = 0;
+    this._minValidSeq = 0;
     this._steadyTimer = null;
     this._burstTimers = [];
+  }
+
+  addSyncListener(fn) {
+    if (typeof fn !== "function") return () => {};
+    this._listeners.add(fn);
+    return () => this.removeSyncListener(fn);
+  }
+
+  removeSyncListener(fn) {
+    this._listeners.delete(fn);
   }
 
   reset() {
     this.stop();
     this.samples = [];
+    this.offsetMs = 0;
+    this.rttMs = 0;
+    this.jitterMs = 0;
     this.synced = false;
+    this._minValidSeq = this._seq;
   }
 
-  startInitialBurst() {
+  startInitialBurst(pruneStale = true) {
     this.stop();
+    if (pruneStale && this.samples.length > 0) {
+      const now = performance.now();
+      this.samples = this.samples.filter((s) => now - s.receivedAt <= 15000);
+    }
     // 10-second calibration window: rapid initial lock + steady samples across cellular/Wi-Fi jitter
     for (let i = 0; i < 8; i++) {
       const timer = setTimeout(() => {
@@ -47,7 +68,11 @@ export class ClockSync {
     }, 5000);
   }
 
-  triggerQuickResync() {
+  triggerQuickResync(pruneStale = true) {
+    if (pruneStale && this.samples.length > 0) {
+      const now = performance.now();
+      this.samples = this.samples.filter((s) => now - s.receivedAt <= 15000);
+    }
     for (let i = 0; i < 5; i++) {
       const timer = setTimeout(() => {
         this._sendOnePing();
@@ -78,6 +103,14 @@ export class ClockSync {
   }
 
   onPong(msg) {
+    if (!msg || typeof msg !== "object") return;
+    if (msg.seq !== undefined) {
+      const seqNum = Number(msg.seq);
+      if (!Number.isFinite(seqNum) || seqNum <= this._minValidSeq) {
+        return;
+      }
+    }
+
     const t3 = performance.now();
     const t0 = Number(msg.t0);
     const t1 = Number(msg.t1);
@@ -90,8 +123,9 @@ export class ClockSync {
     const rtt = Math.max(0, t3 - t0 - (t2 - t1));
     const offset = (t1 - t0 + (t2 - t3)) / 2;
 
+    this.samples = this.samples.filter((s) => t3 - s.receivedAt <= this.maxSampleAgeMs);
     this.samples.push({ rtt, offset, receivedAt: t3 });
-    if (this.samples.length > this.maxSamples) {
+    while (this.samples.length > this.maxSamples) {
       this.samples.shift();
     }
 
@@ -113,6 +147,9 @@ export class ClockSync {
       best.reduce((acc, s) => acc + Math.pow(s.rtt - meanRtt, 2), 0) /
       best.length;
 
+    const prevOffsetMs = this.offsetMs;
+    const wasSynced = this.synced;
+
     if (!this.synced || this.samples.length <= 6 || Math.abs(medianOffset - this.offsetMs) > 400) {
       this.offsetMs = medianOffset;
     } else {
@@ -123,13 +160,27 @@ export class ClockSync {
     this.jitterMs = Math.sqrt(variance);
     this.synced = true;
 
+    const info = {
+      offsetMs: this.offsetMs,
+      prevOffsetMs,
+      offsetDeltaMs: this.offsetMs - prevOffsetMs,
+      rttMs: this.rttMs,
+      jitterMs: this.jitterMs,
+      synced: this.synced,
+      wasSynced,
+      justSynced: !wasSynced,
+      sampleCount: this.samples.length,
+    };
+
     if (typeof this.onSyncUpdateFn === "function") {
-      this.onSyncUpdateFn({
-        offsetMs: this.offsetMs,
-        rttMs: this.rttMs,
-        jitterMs: this.jitterMs,
-        synced: this.synced,
-      });
+      this.onSyncUpdateFn(info);
+    }
+    for (const listener of [...this._listeners]) {
+      try {
+        listener(info);
+      } catch (err) {
+        console.error("ClockSync listener error:", err);
+      }
     }
   }
 

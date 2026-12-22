@@ -1,15 +1,19 @@
 /**
- * Sample-accurate AudioWorklet microphone capture for zero-jitter acoustic calibration.
+ * AudioWorkletProcessor for sample-accurate acoustic calibration capture.
+ * Posts each 128-frame render quantum with its exact AudioContext endTime
+ * so arrival timestamps do not depend on setTimeout/rAF polling.
  */
-class CalCaptureProcessor extends AudioWorkletProcessor {
+class SoundMeshCalProcessor extends AudioWorkletProcessor {
   process(inputs) {
-    const input = inputs[0];
-    if (input && input[0] && input[0].length > 0) {
-      const copy = new Float32Array(input[0]);
-      this.port.postMessage({ samples: copy, ctxTime: currentTime }, [copy.buffer]);
+    const channel = inputs?.[0]?.[0];
+    if (channel && channel.length > 0) {
+      const samples = new Float32Array(channel);
+      const sr = typeof sampleRate === "number" && sampleRate > 0 ? sampleRate : 48000;
+      const endTime = currentTime + samples.length / sr;
+      this.port.postMessage({ samples, endTime }, [samples.buffer]);
     }
     return true;
   }
 }
 
-registerProcessor("cal-capture-processor", CalCaptureProcessor);
+registerProcessor("soundmesh-cal-processor", SoundMeshCalProcessor);
